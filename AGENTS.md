@@ -2,7 +2,8 @@
 
 **Projet :** card_manager — Scan, classement et export de cartes physiques
 **Dépôt :** https://github.com/New7ech/card_manager
-**Statut :** Actions métier locales/offline ; comptes, rôles et statuts partagés via Firebase
+**Statut :** Actions métier locales/offline ; comptes, rôles et statuts partagés via Firebase ;
+Cloud Functions (formule Blaze) pour les écritures sensibles (rôles)
 **SDK Dart requis :** `^3.11.4` (voir `pubspec.yaml` — source de vérité en cas de doute)
 
 > Ce fichier est lu par les agents de codage IA (OpenAI Codex, Google Antigravity, Claude Code via
@@ -30,7 +31,7 @@ Outil interne utilisé par des employés pour :
 | State management | **Aucun package dédié.** `StatefulWidget` + `setState()` partout. Ne pas introduire Riverpod, Provider, Bloc ou GetX sans demande explicite — ce serait un changement d'architecture majeur non sollicité. |
 | Persistance | Journal d'activité détaillé **100% local** dans `app_db.json` (chemin via `path_provider` → `getApplicationSupportDirectory()`), lu/écrit par `DatabaseService` (singleton `.instance`). Les profils utilisateurs et les statistiques multi-utilisateurs du tableau de bord sont dans Firestore (`users/{uid}`, `users/{uid}.stats`, `activity_feed`). Pas de Hive, pas de SQLite. |
 | Authentification | Firebase Auth via `AuthService` (singleton `.instance`) : Email/Password avec email synthétique déterministe `${username.trim().toLowerCase()}@cardmanager.internal`, et connexion Google via `google_sign_in`. La session est restaurée par Firebase Auth (`currentUser` / `authStateChanges()`), sans expiration 24h maison. |
-| Cloud / backend | Firebase est utilisé pour Auth + Firestore des comptes/rôles/statuts et des agrégats d'activité du tableau de bord (`users/{uid}.stats`, `activity_feed`). Pas d'API REST propre à l'app. Autre communication externe : Telegram Bot API (`TelegramService`, via le package `http`) pour les notifications. |
+| Cloud / backend | Firebase est utilisé pour Auth + Firestore des comptes/rôles/statuts et des agrégats d'activité du tableau de bord (`users/{uid}.stats`, `activity_feed`). Cloud Functions (`functions/`, Node 22, appelées via le package `cloud_functions`) pour les écritures que le client ne doit pas faire lui-même : `setUserRole`. Pas d'API REST propre à l'app. Autre communication externe : Telegram Bot API (`TelegramService`, via le package `http`) pour les notifications. |
 | OCR | Pont natif Android via `MethodChannel('com.cardmanager.card_manager/ocr')` (traitement Kotlin + Tesseract côté natif, hors du code Dart). |
 | PDF | Packages `pdf` (génération) + `pdfx` (rendu/preview). |
 | Sélection de fichiers | `image_picker`, `file_picker`. |
@@ -42,7 +43,8 @@ Outil interne utilisé par des employés pour :
 ```text
 lib/
 ├── core/services/     # Singletons métier, appelés directement depuis les écrans (pas d'injection de dépendances) :
-│   ├── auth_service.dart        # AuthService.instance — Firebase Auth + profils Firestore
+│   ├── auth_service.dart        # AuthService.instance — Firebase Auth + profils Firestore, profileChanges, requirePermission
+│   ├── role_policy.dart         # AppRole / AppAction / RolePolicy — matrice des droits (Dart pur, testable)
 │   ├── database_service.dart    # DatabaseService.instance — logs/stats JSON locaux, ActivityLog
 │   ├── telegram_service.dart    # TelegramService.instance — notifications Bot API
 │   ├── hash_service.dart        # Déduplication d'images par hash
@@ -50,15 +52,22 @@ lib/
 │   └── file_service.dart
 ├── screens/            # Écrans (StatefulWidget), pas de séparation domain/data/presentation :
 │   ├── login_screen.dart / register_screen.dart
-│   ├── home_screen.dart         # Contient MainMenuScreen (écran principal post-connexion)
+│   ├── home_screen.dart         # Contient MainMenuScreen (menu filtré par rôle + zone Maintenance admin)
+│   ├── role_guard.dart          # RoleGuard — garde de route, réévaluée en temps réel
 │   └── admin_screen.dart        # Panneau d'administration (TabBarView)
-└── main.dart           # Point d'entrée : init Firebase, init DatabaseService, routage via Firebase Auth
+└── main.dart           # Point d'entrée : init Firebase, init DatabaseService, routage via Firebase Auth,
+                        # surveillance temps réel de users/{uid} (statut + rôle)
+functions/              # Cloud Functions (Node) : index.js (setUserRole), roles.js (politique serveur), test/
+firestore_tests/        # Tests des règles Firestore sur l'émulateur (dev uniquement)
+firestore.rules         # Règles Firestore (source de vérité côté serveur)
 ```
 
 Contrairement à d'autres projets de l'auteur (ex. DriveAuto, en Clean Architecture + Riverpod),
 card_manager reste volontairement simple : services singletons appelés directement et UI en
-`StatefulWidget`/`setState()`. Firebase est limité aux comptes, rôles et statuts ; ne pas importer
-Riverpod, Clean Architecture ou un backend applicatif sans demande explicite.
+`StatefulWidget`/`setState()`. Les Cloud Functions (`functions/`) sont réservées aux écritures
+que le client ne doit pas pouvoir falsifier (rôles, puis journal d'impression et rapports) ; ne pas
+importer Riverpod, Clean Architecture, une API REST ou d'autres fonctions serveur sans demande
+explicite.
 
 ## 🔐 Modèle utilisateur (Firebase Auth + Firestore `users/{uid}`)
 
@@ -68,7 +77,10 @@ Riverpod, Clean Architecture ou un backend applicatif sans demande explicite.
 - Profil Firestore `users/{uid}` :
   - `username`
   - `email` optionnel pour les comptes Google
-  - `role` : `'admin'` | `'user'`
+  - `role` : `'admin'` | `'imprimerie'` | `'user'` ; **absent à l'inscription**. Rôle absent ou
+    inconnu = aucun accès métier (message « Aucun role n'est attribue… »). Le champ `role` n'est
+    jamais écrit par un client : uniquement par la Cloud Function `setUserRole` (ou à la main dans
+    la console Firebase).
   - `status` : `'active'` | `'blocked'` | `'deleted'`
   - `provider` optionnel (ex. `'google.com'`)
   - `createdAt` : `FieldValue.serverTimestamp()`
@@ -79,13 +91,38 @@ Riverpod, Clean Architecture ou un backend applicatif sans demande explicite.
   `role` du document Firestore `users/{uid}` à `'admin'` ; il n'existe plus d'écran dédié de
   configuration initiale.
 - Le point d'entrée écoute en temps réel `users/{uid}` pour la session courante : si le document
-  disparaît par sécurité, ou si `status != 'active'` (`'blocked'`, `'deleted'`, autre statut),
-  l'app déconnecte l'utilisateur et revient à l'écran de connexion avec un message explicite.
+  disparaît par sécurité, si `status != 'active'` (`'blocked'`, `'deleted'`, autre statut), ou si
+  l'écoute est refusée, l'app déconnecte l'utilisateur et revient à l'écran de connexion avec un
+  message explicite. Un changement de rôle est répercuté immédiatement : retour au menu principal
+  (reconstruit selon le nouveau rôle) et message.
 
-> **Inscription = accès immédiat.** Un nouveau compte est créé `active` et la session est établie
-> automatiquement dès l'inscription (pas d'attente de validation admin). Les statuts `'blocked'`
-> et `'deleted'` sont des décisions d'administration qui provoquent la déconnexion temps réel du
-> compte concerné.
+> **Inscription = session immédiate, sans rôle.** Un nouveau compte est créé `active` mais **sans
+> rôle** : il voit seulement le message « aucun rôle attribué » jusqu'à ce qu'un admin lui en
+> attribue un. Les statuts `'blocked'` et `'deleted'` sont des décisions d'administration qui
+> provoquent la déconnexion temps réel du compte concerné.
+
+### Rôles et droits (`RolePolicy`)
+
+| Rôle | Menu | Actions (`AppAction`) |
+|---|---|---|
+| `admin` | « Classer carte d'étudiant », « Classer carte de visite », zone **Maintenance** (Nettoyer les doublons, Scanner PDF OCR), panneau admin | toutes |
+| `imprimerie` | « Classer carte de visite » | `classerCarteVisite` (duplication) |
+| `user` | « Classer carte d'étudiant » | `classerCarteEtudiant` |
+
+- La même matrice est appliquée à trois endroits, à garder synchronisés :
+  `lib/core/services/role_policy.dart`, `firestore.rules`, `functions/roles.js`.
+- Chaque méthode métier commence par `AuthService.instance.requirePermission(AppAction.x)` (ou
+  `_ensureAllowed`) ; chaque route sensible est enveloppée dans `RoleGuard`. Cacher un bouton ne
+  suffit jamais.
+- Changement de rôle : choix explicite parmi les trois rôles dans le panneau admin →
+  `AuthService.changeUserRole` → Cloud Function `setUserRole` (transaction : appelant admin actif,
+  pas soi-même, rôle valide, dernier admin actif jamais rétrogradé, entrée `Modif Role` dans
+  `activity_feed` écrite par le serveur).
+- Règles Firestore : aucun droit pour un compte non `active` ; le propriétaire ne peut modifier
+  que `email`, `provider`, `lastLoginAt`, `updatedAt` et augmenter les compteurs `stats` de ses
+  propres actions ; un admin ne modifie que `status` / remise à zéro des `stats` d'un **autre**
+  compte ; aucune suppression physique de profil ; `activity_feed` en ajout seul, horodatage
+  serveur obligatoire, action limitée au rôle.
 
 ## 📊 Journal d'activité (`ActivityLog`)
 
@@ -95,9 +132,10 @@ pour alimenter `DatabaseService.stats` (`ActivityStats`) sans parser le texte li
 Pour les actions `'Classement'`, `'Duplication'` et `'OCR'`, `AuthService.syncActivityToFirestore`
 synchronise aussi le compteur et le detail dans Firestore sur `users/{uid}.stats` et ajoute une
 entrée top-level dans `activity_feed`.
-Les actions d'administration (`'Blocage'`, `'Deblocage'`, `'Modif Role'`, `'Suppression'`,
+Les actions d'administration (`'Blocage'`, `'Deblocage'`, `'Suppression'`,
 `'Reinitialisation Stats'`) sont publiees dans `activity_feed` via
-`AuthService.logAdminActionToFirestore(action, details)` avec `count == null`.
+`AuthService.logAdminActionToFirestore(action, details)` avec `count == null` ; `'Modif Role'` est
+publiée par la Cloud Function `setUserRole`.
 Le journal détaillé reste une fenêtre glissante locale par appareil, limitée à 2000 entrées.
 Les totaux multi-utilisateurs du tableau de bord admin viennent désormais de Firestore
 (`users/{uid}.stats` pour les KPI/top classeurs, `activity_feed` pour l'activité récente), pas de
@@ -118,7 +156,8 @@ Actions connues : `'Connexion'`, `'Deconnexion'`, `'Echec Connexion'`, `'Blocage
 
 Onglets (4) : **Tableau de bord** (StreamBuilder Firestore sur `users` pour les KPIs/top classeurs
 via `users/{uid}.stats`, et sur `activity_feed` pour l'activité récente multi-utilisateurs),
-**Utilisateurs** (StreamBuilder Firestore sur `users`, blocage/déblocage, changement de rôle,
+**Utilisateurs** (StreamBuilder Firestore sur `users`, blocage/déblocage, choix du rôle parmi
+`admin`/`imprimerie`/`user` via `setUserRole`,
 suppression logique via `status: 'deleted'`, remise a zero des compteurs `users/{uid}.stats`),
 **Telegram** (configuration du bot), **Journal** (historique
 local par appareil, via `DatabaseService.logs`, non synchronisé Firestore).
@@ -131,6 +170,15 @@ flutter run
 flutter build apk --release
 flutter test
 flutter analyze
+
+# Cloud Functions : tests unitaires puis déploiement (formule Blaze)
+npm --prefix functions install
+npm --prefix functions test
+firebase deploy --only functions,firestore:rules,firestore:indexes
+
+# Règles Firestore sur l'émulateur (Java requis), comptes fictifs
+npm --prefix firestore_tests install
+firebase emulators:exec --only firestore --project demo-card-manager "npm --prefix firestore_tests test"
 ```
 
 ## 📝 Règles pour les agents IA

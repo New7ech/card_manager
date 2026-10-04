@@ -6,6 +6,7 @@ import 'package:firebase_auth/firebase_auth.dart' as firebase_auth;
 import 'package:firebase_core/firebase_core.dart';
 import 'core/services/auth_service.dart';
 import 'core/services/database_service.dart';
+import 'core/services/role_policy.dart';
 import 'firebase_options.dart';
 import 'screens/login_screen.dart';
 import 'screens/home_screen.dart';
@@ -21,12 +22,20 @@ void main() async {
   runApp(const CardManagerApp());
 }
 
+// Clés globales : permettent au surveillant de session de fermer un écran
+// devenu interdit et d'afficher un message, quel que soit l'écran ouvert.
+final GlobalKey<NavigatorState> appNavigatorKey = GlobalKey<NavigatorState>();
+final GlobalKey<ScaffoldMessengerState> appMessengerKey =
+    GlobalKey<ScaffoldMessengerState>();
+
 class CardManagerApp extends StatelessWidget {
   const CardManagerApp({super.key});
 
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
+      navigatorKey: appNavigatorKey,
+      scaffoldMessengerKey: appMessengerKey,
       title: 'Gestion de Cartes',
       theme: ThemeData(
         colorScheme: ColorScheme.fromSeed(
@@ -115,7 +124,18 @@ class _BlockWatcherState extends State<_BlockWatcher> {
         .collection('users')
         .doc(widget.uid)
         .snapshots()
-        .listen(_handleProfileSnapshot, onError: (_) {});
+        .listen(_handleProfileSnapshot, onError: _handleWatchError);
+  }
+
+  // Un refus d'accès sur son propre profil signifie une session invalide :
+  // on déconnecte plutôt que de laisser l'app tourner avec un rôle périmé.
+  Future<void> _handleWatchError(Object error) async {
+    if (_isHandlingAccountClosure) return;
+    _isHandlingAccountClosure = true;
+    LoginScreenNotice.showOnNextBuild(
+      'Session invalide. Veuillez vous reconnecter.',
+    );
+    await AuthService.instance.logout();
   }
 
   Future<void> _handleProfileSnapshot(
@@ -124,11 +144,33 @@ class _BlockWatcherState extends State<_BlockWatcher> {
     if (_isHandlingAccountClosure) return;
 
     final status = snapshot.data()?['status']?.toString();
-    if (snapshot.exists && status == 'active') return;
+    if (snapshot.exists && status == 'active') {
+      _applyProfile(snapshot.data()!);
+      return;
+    }
 
     _isHandlingAccountClosure = true;
     LoginScreenNotice.showOnNextBuild(_accountClosureMessage(snapshot, status));
     await AuthService.instance.logout();
+  }
+
+  // Répercute en temps réel un changement de rôle : retour au menu principal
+  // (qui se reconstruit selon le nouveau rôle) et message explicite.
+  void _applyProfile(Map<String, dynamic> data) {
+    final result = AuthService.instance.applyProfileSnapshot(widget.uid, data);
+    if (!result.roleChanged) return;
+
+    appNavigatorKey.currentState?.popUntil((route) => route.isFirst);
+    final newRole = AppRole.tryParse(AuthService.instance.currentUser?.role);
+    appMessengerKey.currentState?.showSnackBar(
+      SnackBar(
+        content: Text(
+          newRole == null
+              ? 'Votre role a ete retire par un administrateur.'
+              : 'Votre role a ete modifie : ${newRole.label}.',
+        ),
+      ),
+    );
   }
 
   String _accountClosureMessage(

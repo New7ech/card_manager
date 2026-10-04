@@ -3,6 +3,7 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import '../core/services/database_service.dart';
 import '../core/services/telegram_service.dart';
 import '../core/services/auth_service.dart';
+import '../core/services/role_policy.dart';
 
 class _DashboardUserStats {
   final int activeUsers;
@@ -91,7 +92,20 @@ class _AdminScreenState extends State<AdminScreen> {
   CollectionReference<Map<String, dynamic>> get _usersCollection =>
       FirebaseFirestore.instance.collection('users');
 
+  // Contrôle de rôle en tête de chaque action d'administration (en plus des
+  // règles Firestore qui refusent ces écritures à un non-admin).
+  bool _ensureAdmin() {
+    try {
+      AuthService.instance.requirePermission(AppAction.administration);
+      return true;
+    } on AccessDeniedException catch (e) {
+      _showSnackBar(e.message, isError: true);
+      return false;
+    }
+  }
+
   Future<void> _handleUnblockUser(User user) async {
+    if (!_ensureAdmin()) return;
     try {
       await _usersCollection.doc(user.id).update({'status': 'active'});
       final details = 'Deblocage de l\'utilisateur : ${user.username}';
@@ -114,6 +128,7 @@ class _AdminScreenState extends State<AdminScreen> {
   }
 
   Future<void> _handleBlockUser(User user) async {
+    if (!_ensureAdmin()) return;
     if (user.id == AuthService.instance.currentUser?.id) {
       _showSnackBar(
         "Vous ne pouvez pas vous bloquer vous-meme !",
@@ -136,7 +151,8 @@ class _AdminScreenState extends State<AdminScreen> {
     }
   }
 
-  Future<void> _handleToggleRole(User user) async {
+  Future<void> _handleChangeRole(User user, int activeAdminCount) async {
+    if (!_ensureAdmin()) return;
     if (user.id == AuthService.instance.currentUser?.id) {
       _showSnackBar(
         "Vous ne pouvez pas modifier votre propre role !",
@@ -144,29 +160,57 @@ class _AdminScreenState extends State<AdminScreen> {
       );
       return;
     }
-    final newRole = user.role == 'admin' ? 'user' : 'admin';
-    try {
-      await _usersCollection.doc(user.id).update({'role': newRole});
-      final details = 'Role de ${user.username} change en : $newRole';
-      await DatabaseService.instance.logActivity(
-        AuthService.instance.currentUser?.username ?? 'admin',
-        'Modif Role',
-        details,
-      );
-      await AuthService.instance.logAdminActionToFirestore(
-        'Modif Role',
-        details,
-      );
-      _showSnackBar("Role de '${user.username}' mis a jour : $newRole.");
-    } catch (_) {
-      _showSnackBar(
-        "Impossible de modifier le role de '${user.username}'.",
-        isError: true,
-      );
+
+    // Choix explicite parmi les trois rôles (plus de bascule admin/user).
+    final newRole = await showDialog<String>(
+      context: context,
+      builder: (ctx) => SimpleDialog(
+        title: Text("Role de '${user.username}'"),
+        children: [
+          for (final role in AppRole.values)
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(ctx, role.value),
+              child: Row(
+                children: [
+                  Icon(
+                    role.value == user.role
+                        ? Icons.radio_button_checked
+                        : Icons.radio_button_unchecked,
+                    size: 20,
+                  ),
+                  const SizedBox(width: 12),
+                  Text(role.label),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+    if (newRole == null || newRole == user.role) return;
+
+    final result = await AuthService.instance.changeUserRole(
+      targetUid: user.id,
+      currentTargetRole: user.role,
+      newRole: newRole,
+      activeAdminCount: activeAdminCount,
+    );
+    if (!mounted) return;
+    if (!result.success) {
+      _showSnackBar(result.message, isError: true);
+      return;
     }
+
+    // Le journal Firestore 'Modif Role' est écrit par la Cloud Function.
+    await DatabaseService.instance.logActivity(
+      AuthService.instance.currentUser?.username ?? 'admin',
+      'Modif Role',
+      'Role de ${user.username} change en : $newRole',
+    );
+    _showSnackBar("Role de '${user.username}' mis a jour : $newRole.");
   }
 
   Future<void> _handleDeleteUser(User user) async {
+    if (!_ensureAdmin()) return;
     if (user.id == AuthService.instance.currentUser?.id) {
       _showSnackBar(
         "Vous ne pouvez pas supprimer votre propre compte !",
@@ -219,6 +263,7 @@ class _AdminScreenState extends State<AdminScreen> {
   }
 
   Future<void> _handleResetStats(User user) async {
+    if (!_ensureAdmin()) return;
     final confirm = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -1008,8 +1053,8 @@ class _AdminScreenState extends State<AdminScreen> {
       id: doc.id,
       username: data['username']?.toString() ?? 'Utilisateur',
       passwordHash: '',
-      role: data['role']?.toString() ?? 'user',
-      status: data['status']?.toString() ?? 'active',
+      role: data['role']?.toString() ?? '',
+      status: data['status']?.toString() ?? '',
       createdAt: _readFirestoreDate(data['createdAt']),
     );
   }
@@ -1052,6 +1097,10 @@ class _AdminScreenState extends State<AdminScreen> {
         if (allUsers.isEmpty) {
           return const Center(child: Text('Aucun utilisateur disponible.'));
         }
+
+        final activeAdminCount = allUsers
+            .where((u) => u.role == AppRole.admin.value && u.status == 'active')
+            .length;
 
         return ListView.builder(
           padding: const EdgeInsets.all(16),
@@ -1149,7 +1198,7 @@ class _AdminScreenState extends State<AdminScreen> {
                                       ],
                                     ),
                                     Text(
-                                      'Role: ${user.role.toUpperCase()}',
+                                      'Role: ${AppRole.tryParse(user.role)?.label ?? 'Aucun (a attribuer)'}',
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: TextStyle(
@@ -1236,7 +1285,8 @@ class _AdminScreenState extends State<AdminScreen> {
                                   color: Colors.purple,
                                 ),
                                 tooltip: 'Changer le role',
-                                onPressed: () => _handleToggleRole(user),
+                                onPressed: () =>
+                                    _handleChangeRole(user, activeAdminCount),
                               ),
                               IconButton(
                                 icon: const Icon(

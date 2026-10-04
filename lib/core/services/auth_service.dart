@@ -1,10 +1,14 @@
+import 'dart:async';
+
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:cloud_functions/cloud_functions.dart';
 import 'package:firebase_auth/firebase_auth.dart' as firebase_auth;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 
 import 'database_service.dart';
+import 'role_policy.dart';
 import 'telegram_service.dart';
 
 String _usernameToEmail(String username) =>
@@ -39,8 +43,10 @@ class AuthService {
   static final AuthService instance = AuthService._internal();
   AuthService._internal();
 
-  final firebase_auth.FirebaseAuth _auth = firebase_auth.FirebaseAuth.instance;
-  final FirebaseFirestore _firestore = FirebaseFirestore.instance;
+  // Accès paresseux : le singleton peut être instancié (tests, écrans) sans
+  // qu'une application Firebase soit initialisée.
+  firebase_auth.FirebaseAuth get _auth => firebase_auth.FirebaseAuth.instance;
+  FirebaseFirestore get _firestore => FirebaseFirestore.instance;
   final GoogleSignIn _googleSignIn = GoogleSignIn(
     scopes: ['email'],
     serverClientId: _googleServerClientId,
@@ -48,6 +54,100 @@ class AuthService {
 
   User? _currentUser;
   User? get currentUser => _currentUser;
+
+  final StreamController<User?> _profileController =
+      StreamController<User?>.broadcast();
+
+  /// Émet le profil courant à chaque changement (rôle, statut, connexion,
+  /// déconnexion). Les écrans s'y abonnent pour se reconstruire en temps réel.
+  Stream<User?> get profileChanges => _profileController.stream;
+
+  void _setCurrentUser(User? user) {
+    _currentUser = user;
+    _profileController.add(user);
+  }
+
+  /// Réservé aux tests : injecte un profil sans passer par Firebase.
+  @visibleForTesting
+  void setCurrentUserForTest(User? user) => _setCurrentUser(user);
+
+  /// Met à jour le profil courant à partir du document Firestore `users/{uid}`
+  /// reçu en temps réel. Retourne l'ancien rôle si le rôle a changé.
+  ({bool roleChanged, String previousRole}) applyProfileSnapshot(
+    String uid,
+    Map<String, dynamic> data,
+  ) {
+    final previous = _currentUser;
+    final updated = _userFromFirestore(
+      uid,
+      data,
+      displayName: _auth.currentUser?.displayName,
+      email: _auth.currentUser?.email,
+    );
+    final roleChanged = previous != null && previous.role != updated.role;
+    if (previous == null ||
+        roleChanged ||
+        previous.status != updated.status ||
+        previous.username != updated.username) {
+      _setCurrentUser(updated);
+    }
+    return (roleChanged: roleChanged, previousRole: previous?.role ?? '');
+  }
+
+  /// Contrôle de rôle à appeler en tête de chaque méthode métier.
+  /// Lève [AccessDeniedException] si le profil courant n'autorise pas [action].
+  void requirePermission(AppAction action) {
+    final user = _currentUser;
+    if (user == null) {
+      throw const AccessDeniedException('Aucune session active.');
+    }
+    if (user.status != 'active') {
+      throw const AccessDeniedException('Compte inactif.');
+    }
+    RolePolicy.require(user.role, action);
+  }
+
+  /// Change le rôle d'un utilisateur via la Cloud Function `setUserRole`,
+  /// seule autorisée à écrire le champ `role` (vérifications en transaction :
+  /// appelant admin actif, pas soi-même, rôle valide, dernier admin protégé).
+  Future<AuthResult> changeUserRole({
+    required String targetUid,
+    required String? currentTargetRole,
+    required String newRole,
+    required int activeAdminCount,
+  }) async {
+    final actor = _currentUser;
+    final localError = RolePolicy.validateRoleChange(
+      actorRole: actor?.role,
+      actorUid: actor?.id ?? '',
+      targetUid: targetUid,
+      currentTargetRole: currentTargetRole,
+      newRole: newRole,
+      activeAdminCount: activeAdminCount,
+    );
+    if (localError != null) {
+      return AuthResult(success: false, message: localError);
+    }
+
+    try {
+      await FirebaseFunctions.instance.httpsCallable('setUserRole').call({
+        'uid': targetUid,
+        'role': newRole,
+      });
+      return AuthResult(success: true, message: 'Role mis a jour.');
+    } on FirebaseFunctionsException catch (e) {
+      return AuthResult(
+        success: false,
+        message: e.message ?? 'Modification du role impossible.',
+      );
+    } catch (_) {
+      return AuthResult(
+        success: false,
+        message:
+            'Modification du role impossible. Verifiez la connexion internet.',
+      );
+    }
+  }
 
   CollectionReference<Map<String, dynamic>> get _usersCollection =>
       _firestore.collection('users');
@@ -155,7 +255,7 @@ class AuthService {
       );
       final user = profileResult.user;
 
-      _currentUser = user;
+      _setCurrentUser(user);
       await DatabaseService.instance.logActivity(
         user.username,
         'Connexion',
@@ -171,7 +271,7 @@ class AuthService {
       return AuthResult(success: false, message: _loginErrorMessage(e));
     } on _ProfileException catch (e) {
       await _auth.signOut().catchError((_) {});
-      _currentUser = null;
+      _setCurrentUser(null);
       return AuthResult(success: false, message: e.message);
     } catch (_) {
       return AuthResult(
@@ -223,7 +323,6 @@ class AuthService {
         'uid': firebaseUser.uid,
         'username': trimmedUsername,
         if (firebaseUser.email != null) 'email': firebaseUser.email,
-        'role': 'user',
         'status': 'active',
         'provider': 'password',
         'createdAt': FieldValue.serverTimestamp(),
@@ -236,12 +335,12 @@ class AuthService {
         id: firebaseUser.uid,
         username: trimmedUsername,
         passwordHash: '',
-        role: 'user',
+        role: '',
         status: 'active',
         createdAt: now,
       );
 
-      _currentUser = user;
+      _setCurrentUser(user);
       await DatabaseService.instance.logActivity(
         user.username,
         'Inscription',
@@ -253,7 +352,7 @@ class AuthService {
           TelegramService.instance.sendMessage(
             "**Nouvelle inscription d'utilisateur**\n"
             "- Nom d'utilisateur : ${user.username}\n"
-            "- Statut : Actif\n"
+            "- Statut : Actif, role a attribuer par un administrateur\n"
             "- Date : ${now.day.toString().padLeft(2, '0')}/${now.month.toString().padLeft(2, '0')}/${now.year}",
           );
         }
@@ -304,7 +403,7 @@ class AuthService {
       );
       final user = profileResult.user;
 
-      _currentUser = user;
+      _setCurrentUser(user);
       await DatabaseService.instance.logActivity(
         user.username,
         profileResult.created ? 'Inscription' : 'Connexion',
@@ -320,7 +419,7 @@ class AuthService {
             TelegramService.instance.sendMessage(
               "**Nouvelle inscription Google**\n"
               "- Nom d'utilisateur : ${user.username}\n"
-              "- Statut : Actif\n"
+              "- Statut : Actif, role a attribuer par un administrateur\n"
               "- Date : ${now.day.toString().padLeft(2, '0')}/${now.month.toString().padLeft(2, '0')}/${now.year}",
             );
           }
@@ -337,7 +436,7 @@ class AuthService {
     } on _ProfileException catch (e) {
       await _auth.signOut().catchError((_) {});
       await _googleSignIn.signOut().catchError((_) => null);
-      _currentUser = null;
+      _setCurrentUser(null);
       return AuthResult(success: false, message: e.message);
     } on PlatformException catch (e) {
       return AuthResult(
@@ -418,7 +517,7 @@ class AuthService {
         'Utilisateur deconnecte.',
       );
     }
-    _currentUser = null;
+    _setCurrentUser(null);
     await _auth.signOut();
     await _googleSignIn.signOut();
   }
@@ -428,14 +527,14 @@ class AuthService {
         _auth.currentUser ?? await _auth.authStateChanges().first;
 
     if (firebaseUser == null) {
-      _currentUser = null;
+      _setCurrentUser(null);
       return null;
     }
 
     final profileResult = await _loadOrCreateUserProfile(firebaseUser);
     final user = profileResult.user;
 
-    _currentUser = user;
+    _setCurrentUser(user);
     return user;
   }
 
@@ -473,7 +572,6 @@ class AuthService {
         'uid': firebaseUser.uid,
         'username': profileUsername,
         if (firebaseUser.email != null) 'email': firebaseUser.email,
-        'role': 'user',
         'status': 'active',
         'provider': provider ?? _providerFromFirebaseUser(firebaseUser),
         'createdAt': FieldValue.serverTimestamp(),
@@ -487,7 +585,7 @@ class AuthService {
           id: firebaseUser.uid,
           username: profileUsername,
           passwordHash: '',
-          role: 'user',
+          role: '',
           status: 'active',
           createdAt: DateTime.now(),
         ),
@@ -566,8 +664,8 @@ class AuthService {
       id: uid,
       username: username,
       passwordHash: '',
-      role: (data['role'] as String?) ?? 'user',
-      status: (data['status'] as String?) ?? 'active',
+      role: (data['role'] as String?) ?? '',
+      status: (data['status'] as String?) ?? '',
       createdAt: _readCreatedAt(data['createdAt']),
     );
   }

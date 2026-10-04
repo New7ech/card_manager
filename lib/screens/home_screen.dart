@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
@@ -12,8 +13,10 @@ import '../core/services/hash_service.dart';
 import '../core/services/pdf_service.dart';
 import '../core/services/auth_service.dart';
 import '../core/services/database_service.dart';
+import '../core/services/role_policy.dart';
 import '../core/services/telegram_service.dart';
 import 'admin_screen.dart';
+import 'role_guard.dart';
 
 const _logoAsset = 'assets/images/card_manager_logo.png';
 
@@ -28,6 +31,34 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
   final ImagePicker _picker = ImagePicker();
   bool _isLoading = false;
   String _progressMessage = '';
+  StreamSubscription? _profileSubscription;
+
+  @override
+  void initState() {
+    super.initState();
+    // Le menu se reconstruit dès que le rôle change côté Firestore.
+    _profileSubscription = AuthService.instance.profileChanges.listen((_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _profileSubscription?.cancel();
+    super.dispose();
+  }
+
+  // Contrôle de rôle en tête de chaque méthode métier : cacher un bouton ne
+  // suffit pas, l'action elle-même refuse un rôle non autorisé.
+  bool _ensureAllowed(AppAction action) {
+    try {
+      AuthService.instance.requirePermission(action);
+      return true;
+    } on AccessDeniedException catch (e) {
+      _showSnackBar(e.message);
+      return false;
+    }
+  }
 
   void _setLoading(bool value, [String message = '']) {
     if (!mounted) return;
@@ -78,6 +109,7 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
   }
 
   Future<void> _handleClasser() async {
+    if (!_ensureAllowed(AppAction.classerCarteEtudiant)) return;
     final files = await _pickImages();
     if (files == null) return;
     try {
@@ -147,6 +179,7 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
   }
 
   Future<void> _handleDoublons() async {
+    if (!_ensureAllowed(AppAction.maintenance)) return;
     // Sur Android : demander MANAGE_EXTERNAL_STORAGE pour accéder aux vrais chemins.
     bool hasFullAccess = false;
     if (Platform.isAndroid) {
@@ -351,6 +384,7 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
   }
 
   Future<void> _handleDupliquer() async {
+    if (!_ensureAllowed(AppAction.classerCarteVisite)) return;
     final int? count = await _askCopyCount();
     if (count == null) return;
 
@@ -414,6 +448,7 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
   static const _ocrChannel = MethodChannel('com.cardmanager.card_manager/ocr');
 
   Future<void> _handleOcr() async {
+    if (!_ensureAllowed(AppAction.maintenance)) return;
     try {
       final String? jsonString = await _ocrChannel.invokeMethod('startOcrScan');
       if (jsonString != null) {
@@ -657,7 +692,8 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
 
   Widget _buildUserBar(BuildContext context) {
     final currentUser = AuthService.instance.currentUser;
-    final isAdmin = currentUser?.role == 'admin';
+    final role = AppRole.tryParse(currentUser?.role);
+    final isAdmin = role == AppRole.admin;
 
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
@@ -700,7 +736,7 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
                     ),
                   ),
                   Text(
-                    isAdmin ? 'Administrateur' : 'Utilisateur',
+                    role?.label ?? 'Aucun role',
                     style: TextStyle(color: Colors.grey.shade600, fontSize: 11),
                   ),
                 ],
@@ -717,7 +753,10 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
                     Navigator.of(context)
                         .push(
                           MaterialPageRoute(
-                            builder: (_) => const AdminScreen(),
+                            builder: (_) => const RoleGuard(
+                              action: AppAction.administration,
+                              child: AdminScreen(),
+                            ),
                           ),
                         )
                         .then((_) {
@@ -760,43 +799,7 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
                   const SizedBox(height: 16),
                   _buildHeader(),
                   const SizedBox(height: 32),
-                  _sectionLabel('Actions'),
-                  const SizedBox(height: 12),
-                  _buildActionCard(
-                    title: 'Classer',
-                    subtitle:
-                        'Supprime les doublons et génère un PDF A4 en grille.',
-                    icon: Icons.grid_view_rounded,
-                    color: Colors.blue.shade600,
-                    onTap: _handleClasser,
-                  ),
-                  const SizedBox(height: 12),
-                  _buildActionCard(
-                    title: 'Nettoyer les doublons',
-                    subtitle:
-                        'Analyse un dossier (images + PDF) et déplace les doublons.',
-                    icon: Icons.cleaning_services_rounded,
-                    color: Colors.green.shade600,
-                    onTap: _handleDoublons,
-                  ),
-                  const SizedBox(height: 12),
-                  _buildActionCard(
-                    title: 'Dupliquer une carte',
-                    subtitle:
-                        'Génère un PDF avec 1 à 30 copies d\'une seule carte.',
-                    icon: Icons.copy_all_rounded,
-                    color: Colors.orange.shade700,
-                    onTap: _handleDupliquer,
-                  ),
-                  const SizedBox(height: 12),
-                  _buildActionCard(
-                    title: 'Scanner PDF de cartes',
-                    subtitle:
-                        'Extrait automatiquement les noms et prénoms depuis un PDF.',
-                    icon: Icons.document_scanner_rounded,
-                    color: Colors.purple.shade600,
-                    onTap: _handleOcr,
-                  ),
+                  ..._buildMenuForRole(),
                   const SizedBox(height: 28),
                   _buildInfoBanner(),
                 ],
@@ -810,6 +813,94 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
   }
 
   // ── Widgets de construction ──────────────────────────────────────────────
+
+  // Menu filtré par rôle (voir RolePolicy) : admin = étudiant + visite +
+  // maintenance ; imprimerie = visite ; user = étudiant ; sinon aucun accès.
+  List<Widget> _buildMenuForRole() {
+    final role = AuthService.instance.currentUser?.role;
+    if (AppRole.tryParse(role) == null) {
+      return [_buildNoRoleBanner()];
+    }
+
+    final widgets = <Widget>[_sectionLabel('Actions')];
+    void addCard(Widget card) {
+      widgets
+        ..add(const SizedBox(height: 12))
+        ..add(card);
+    }
+
+    if (RolePolicy.can(role, AppAction.classerCarteEtudiant)) {
+      addCard(
+        _buildActionCard(
+          title: "Classer carte d'étudiant",
+          subtitle: 'Supprime les doublons et génère un PDF A4 en grille.',
+          icon: Icons.grid_view_rounded,
+          color: Colors.blue.shade600,
+          onTap: _handleClasser,
+        ),
+      );
+    }
+    if (RolePolicy.can(role, AppAction.classerCarteVisite)) {
+      addCard(
+        _buildActionCard(
+          title: 'Classer carte de visite',
+          subtitle: "Génère un PDF avec 1 à 30 copies d'une seule carte.",
+          icon: Icons.copy_all_rounded,
+          color: Colors.orange.shade700,
+          onTap: _handleDupliquer,
+        ),
+      );
+    }
+    if (RolePolicy.can(role, AppAction.maintenance)) {
+      widgets
+        ..add(const SizedBox(height: 28))
+        ..add(_sectionLabel('Maintenance'));
+      addCard(
+        _buildActionCard(
+          title: 'Nettoyer les doublons',
+          subtitle:
+              'Analyse un dossier (images + PDF) et déplace les doublons.',
+          icon: Icons.cleaning_services_rounded,
+          color: Colors.green.shade600,
+          onTap: _handleDoublons,
+        ),
+      );
+      addCard(
+        _buildActionCard(
+          title: 'Scanner PDF de cartes',
+          subtitle:
+              'Extrait automatiquement les noms et prénoms depuis un PDF.',
+          icon: Icons.document_scanner_rounded,
+          color: Colors.purple.shade600,
+          onTap: _handleOcr,
+        ),
+      );
+    }
+    return widgets;
+  }
+
+  Widget _buildNoRoleBanner() {
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: Colors.orange.shade50,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: Colors.orange.shade200),
+      ),
+      child: Row(
+        children: [
+          Icon(Icons.lock_outline, color: Colors.orange.shade800),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Text(
+              RolePolicy.noRoleMessage,
+              style: TextStyle(fontSize: 14, color: Colors.orange.shade900),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 
   Widget _buildHeader() {
     return Container(

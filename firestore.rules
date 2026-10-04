@@ -1,31 +1,126 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    function isAuthenticated() { return request.auth != null; }
-    function isAdmin() {
-      return isAuthenticated() &&
-        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin';
+
+    // ── Identité et rôles ────────────────────────────────────────────────
+    // Matrice identique à lib/core/services/role_policy.dart et
+    // functions/roles.js : toute modification doit être reportée aux trois.
+
+    function isSignedIn() { return request.auth != null; }
+
+    function myProfile() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
     }
-    function isOwner(userId) { return isAuthenticated() && request.auth.uid == userId; }
+
+    // Un compte bloqué, supprimé ou sans profil n'a plus aucun droit métier.
+    function isActive() {
+      return isSignedIn() && myProfile().get('status', '') == 'active';
+    }
+
+    function myRole() { return myProfile().get('role', ''); }
+
+    function isAdmin() { return isActive() && myRole() == 'admin'; }
+    function canClasserEtudiant() { return isActive() && myRole() in ['admin', 'user']; }
+    function canClasserVisite() { return isActive() && myRole() in ['admin', 'imprimerie']; }
+    function canMaintenance() { return isAdmin(); }
+
+    function isOwner(userId) { return isSignedIn() && request.auth.uid == userId; }
+
+    // ── users/{uid} ──────────────────────────────────────────────────────
+    // Le champ `role` n'est JAMAIS écrit par un client : uniquement par la
+    // Cloud Function setUserRole (Admin SDK) ou à la main depuis la console.
+
+    // Création de son propre profil : actif, sans rôle.
     function isOwnerProfileCreate(userId) {
-      return isOwner(userId) &&
-        request.resource.data.role == 'user' &&
-        request.resource.data.status == 'active';
+      let data = request.resource.data;
+      return isOwner(userId)
+        && data.keys().hasOnly(['uid', 'username', 'email', 'status', 'provider',
+                                'createdAt', 'lastLoginAt', 'updatedAt'])
+        && data.uid == userId
+        && data.status == 'active';
     }
+
+    // Compteur d'activité : inchangé, ou en hausse si le rôle autorise
+    // l'action correspondante. (Provisoire : déplacé côté serveur à l'étape 4.)
+    function counterOk(name, allowed) {
+      let before = resource.data.get('stats', {}).get(name, 0);
+      let after = request.resource.data.get('stats', {}).get(name, 0);
+      return after == before || (allowed && after is int && after > before);
+    }
+
+    function ownerStatsOk() {
+      let stats = request.resource.data.get('stats', {});
+      return stats.keys().hasOnly(['classement', 'duplication', 'ocr', 'lastActivityAt'])
+        && stats.get('lastActivityAt', request.time) == request.time
+        && counterOk('classement', canClasserEtudiant())
+        && counterOk('duplication', canClasserVisite())
+        && counterOk('ocr', canMaintenance());
+    }
+
     function isOwnerProfileUpdate(userId) {
-      return isOwner(userId) &&
-        !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role', 'status']);
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      return isOwner(userId) && (
+        changed.hasOnly(['email', 'provider', 'lastLoginAt', 'updatedAt'])
+        || (isActive()
+            && changed.hasOnly(['email', 'provider', 'lastLoginAt', 'updatedAt', 'stats'])
+            && ownerStatsOk())
+      );
     }
+
+    // Remise à zéro des compteurs par un admin (jamais d'augmentation).
+    function adminStatsResetOk() {
+      let stats = request.resource.data.get('stats', {});
+      return stats.get('classement', 0) == 0
+        && stats.get('duplication', 0) == 0
+        && stats.get('ocr', 0) == 0
+        && stats.get('lastActivityAt', null)
+             == resource.data.get('stats', {}).get('lastActivityAt', null);
+    }
+
+    // Un admin agit sur le statut ou les compteurs d'un AUTRE compte.
+    function isAdminUpdate(userId) {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      return isAdmin()
+        && request.auth.uid != userId
+        && changed.hasOnly(['status', 'stats', 'updatedAt'])
+        && request.resource.data.status in ['active', 'blocked', 'deleted']
+        && (!changed.hasAny(['stats']) || adminStatsResetOk());
+    }
+
     match /users/{userId} {
+      // Le propriétaire lit toujours son profil (même bloqué) pour que l'app
+      // détecte le blocage et le changement de rôle en temps réel.
       allow get: if isOwner(userId) || isAdmin();
       allow list: if isAdmin();
-      allow create: if isOwnerProfileCreate(userId) || isAdmin();
-      allow update: if isOwnerProfileUpdate(userId) || isAdmin();
-      allow delete: if isAdmin();
+      allow create: if isOwnerProfileCreate(userId);
+      allow update: if isOwnerProfileUpdate(userId) || isAdminUpdate(userId);
+      // Suppression logique uniquement (status: 'deleted').
+      allow delete: if false;
     }
+
+    // ── activity_feed ────────────────────────────────────────────────────
+
+    function feedActionOk(action, count) {
+      return (action == 'Classement' && canClasserEtudiant() && count is int && count > 0)
+        || (action == 'Duplication' && canClasserVisite() && count is int && count > 0)
+        || (action == 'OCR' && canMaintenance() && count is int && count >= 0)
+        || (action in ['Blocage', 'Deblocage', 'Suppression', 'Reinitialisation Stats']
+            && isAdmin() && count == null);
+    }
+
     match /activity_feed/{docId} {
-      allow create: if isAuthenticated() && request.resource.data.userId == request.auth.uid;
-      allow list, get: if isAdmin();
+      allow create: if isActive()
+        && request.resource.data.keys().hasOnly(
+             ['userId', 'username', 'action', 'details', 'count', 'timestamp'])
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.username == myProfile().get('username', '')
+        && request.resource.data.timestamp == request.time
+        && request.resource.data.details is string
+        && request.resource.data.details.size() <= 500
+        && feedActionOk(request.resource.data.action, request.resource.data.get('count', null));
+      allow get, list: if isAdmin();
+      // Journal en ajout seul : aucune modification ni suppression.
+      allow update, delete: if false;
     }
   }
 }
