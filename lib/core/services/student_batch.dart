@@ -1,0 +1,181 @@
+import 'card_identifier.dart';
+import 'print_history_service.dart';
+
+// Brouillon d'un lot « Classer carte d'étudiant » : identification de chaque
+// carte, résultat de l'historique central et décisions de réimpression.
+// Logique pure (sans Firebase ni widgets) pour être testée unitairement.
+
+enum HistoryStatus {
+  /// Historique pas encore lu (ou identifiant modifié depuis la lecture).
+  nonVerifie,
+
+  /// Aucune impression connue sur le serveur.
+  inedite,
+
+  /// Au moins une impression connue sur le serveur.
+  dejaImprimee,
+}
+
+enum CardDecision {
+  /// Aucune décision : bloquant pour une carte déjà imprimée.
+  aucune,
+
+  /// La carte est retirée du lot (absente du PDF, tracée dans le lot).
+  retirer,
+
+  /// Réimpression assumée, avec motif obligatoire inscrit dans l'audit.
+  reimprimer,
+
+  /// Réservé à un futur circuit d'approbation admin (bloquant tant que présent).
+  attenteApprobation,
+}
+
+class BatchCard {
+  final String sourcePath;
+  String identifierInput = '';
+  CardIdentifier? identifier;
+  String? identifierError;
+  HistoryStatus historyStatus = HistoryStatus.nonVerifie;
+  PrintHistoryEntry? history;
+  CardDecision decision = CardDecision.aucune;
+  String reason = '';
+
+  BatchCard(this.sourcePath);
+
+  bool get isRemoved => decision == CardDecision.retirer;
+}
+
+class StudentBatchDraft {
+  final CardIdType idType;
+  final List<BatchCard> cards;
+
+  /// Doublons exacts (même fichier, même hash) écartés à l'import. Ce n'est
+  /// PAS une protection contre les réimpressions : seul l'historique central
+  /// en est une.
+  final int exactDuplicatesRemoved;
+
+  DateTime? checkedAt;
+
+  StudentBatchDraft({
+    required List<String> sourcePaths,
+    this.idType = CardIdType.matricule,
+    this.exactDuplicatesRemoved = 0,
+  }) : cards = sourcePaths.map(BatchCard.new).toList();
+
+  /// Saisie ou correction de l'identifiant : invalide le contrôle de cette
+  /// carte (historique et décision doivent être refaits).
+  void setIdentifier(int index, String raw) {
+    final card = cards[index];
+    card.identifierInput = raw;
+    card.identifierError = null;
+    card.identifier = CardIdentifier.tryParse(
+      idType,
+      raw,
+      onError: (message) => card.identifierError = message,
+    );
+    card.historyStatus = HistoryStatus.nonVerifie;
+    card.history = null;
+    if (card.decision != CardDecision.retirer) {
+      card.decision = CardDecision.aucune;
+      card.reason = '';
+    }
+    checkedAt = null;
+  }
+
+  /// Clés de l'historique à interroger (cartes identifiées, non retirées).
+  List<String> get keysToCheck => [
+    for (final card in cards)
+      if (!card.isRemoved && card.identifier != null) card.identifier!.key,
+  ];
+
+  /// Applique le résultat lu sur le serveur. Une clé absente du résultat
+  /// laisse la carte « non vérifiée » (jamais « inédite » par défaut).
+  void applyHistory(Map<String, PrintHistoryEntry?> results, DateTime now) {
+    for (final card in cards) {
+      final key = card.identifier?.key;
+      if (key == null || !results.containsKey(key)) continue;
+      final entry = results[key];
+      card.history = entry;
+      card.historyStatus = entry == null || entry.printCount <= 0
+          ? HistoryStatus.inedite
+          : HistoryStatus.dejaImprimee;
+    }
+    checkedAt = now;
+  }
+
+  /// Enregistre une décision. Retourne un message d'erreur ou `null`.
+  String? decide(int index, CardDecision decision, {String reason = ''}) {
+    final card = cards[index];
+    final trimmed = reason.trim();
+    if (decision == CardDecision.reimprimer) {
+      if (card.historyStatus != HistoryStatus.dejaImprimee) {
+        return "Seule une carte deja imprimee peut etre marquee comme reimpression.";
+      }
+      if (trimmed.isEmpty) {
+        return 'Le motif de reimpression est obligatoire.';
+      }
+    }
+    card.decision = decision;
+    card.reason = decision == CardDecision.reimprimer ? trimmed : '';
+    return null;
+  }
+
+  /// Cartes qui figureront dans le PDF.
+  List<BatchCard> get cardsToPrint =>
+      cards.where((card) => !card.isRemoved).toList();
+
+  int get reprintCount =>
+      cards.where((card) => card.decision == CardDecision.reimprimer).length;
+
+  /// Identifiants saisis plusieurs fois dans le lot (cartes non retirées).
+  Set<CardIdentifier> get duplicateIdentifiers {
+    final seen = <CardIdentifier>{};
+    final duplicates = <CardIdentifier>{};
+    for (final card in cardsToPrint) {
+      final id = card.identifier;
+      if (id != null && !seen.add(id)) duplicates.add(id);
+    }
+    return duplicates;
+  }
+
+  /// Raisons qui empêchent de continuer. Vide = le lot peut avancer.
+  List<String> blockingIssues() {
+    final issues = <String>[];
+    final duplicates = duplicateIdentifiers;
+    for (var i = 0; i < cards.length; i++) {
+      final card = cards[i];
+      if (card.isRemoved) continue;
+      final label = 'Carte ${i + 1}';
+      if (card.identifier == null) {
+        issues.add(
+          '$label : ${card.identifierError ?? 'identifiant manquant'}',
+        );
+        continue;
+      }
+      if (duplicates.contains(card.identifier)) {
+        issues.add('$label : ${card.identifier} saisi plusieurs fois.');
+      }
+      switch (card.historyStatus) {
+        case HistoryStatus.nonVerifie:
+          issues.add('$label : historique non verifie.');
+        case HistoryStatus.inedite:
+          break;
+        case HistoryStatus.dejaImprimee:
+          if (card.decision == CardDecision.aucune) {
+            issues.add(
+              '$label : deja imprimee, retirez-la ou justifiez la reimpression.',
+            );
+          } else if (card.decision == CardDecision.reimprimer &&
+              card.reason.isEmpty) {
+            issues.add('$label : motif de reimpression manquant.');
+          } else if (card.decision == CardDecision.attenteApprobation) {
+            issues.add("$label : en attente d'approbation administrateur.");
+          }
+      }
+    }
+    if (cardsToPrint.isEmpty) issues.add('Aucune carte a imprimer.');
+    return issues;
+  }
+
+  bool get canProceed => blockingIssues().isEmpty;
+}

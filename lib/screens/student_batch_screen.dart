@@ -1,0 +1,507 @@
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:share_plus/share_plus.dart';
+
+import '../core/services/auth_service.dart';
+import '../core/services/database_service.dart';
+import '../core/services/file_service.dart';
+import '../core/services/hash_service.dart';
+import '../core/services/pdf_service.dart';
+import '../core/services/print_history_service.dart';
+import '../core/services/role_policy.dart';
+import '../core/services/student_batch.dart';
+import '../core/services/telegram_service.dart';
+
+/// « Classer carte d'étudiant » : identification de chaque carte, lecture de
+/// l'historique central sur le serveur, décisions de réimpression, puis PDF.
+class StudentBatchScreen extends StatefulWidget {
+  final List<File> files;
+
+  /// Injectable pour les tests ; par défaut, lecture Firestore côté serveur.
+  final PrintHistoryService? historyService;
+
+  const StudentBatchScreen({
+    super.key,
+    required this.files,
+    this.historyService,
+  });
+
+  @override
+  State<StudentBatchScreen> createState() => _StudentBatchScreenState();
+}
+
+class _StudentBatchScreenState extends State<StudentBatchScreen> {
+  StudentBatchDraft? _draft;
+  bool _isBusy = true;
+  String _busyMessage = 'Analyse des doublons exacts...';
+
+  PrintHistoryService get _history =>
+      widget.historyService ?? PrintHistoryService.instance;
+
+  @override
+  void initState() {
+    super.initState();
+    _prepareDraft();
+  }
+
+  Future<void> _prepareDraft() async {
+    try {
+      final result = await HashService.processDuplicates(widget.files);
+      if (!mounted) return;
+      setState(() {
+        _draft = StudentBatchDraft(
+          sourcePaths: result.uniqueFiles.map((f) => f.path).toList(),
+          exactDuplicatesRemoved: result.duplicates.length,
+        );
+        _isBusy = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _draft = StudentBatchDraft(
+          sourcePaths: widget.files.map((f) => f.path).toList(),
+        );
+        _isBusy = false;
+      });
+    }
+  }
+
+  void _setBusy(bool value, [String message = '']) {
+    if (!mounted) return;
+    setState(() {
+      _isBusy = value;
+      _busyMessage = message;
+    });
+  }
+
+  void _showSnackBar(String message, {bool isError = false}) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(message),
+        backgroundColor: isError ? Colors.red.shade800 : null,
+      ),
+    );
+  }
+
+  bool _ensureAllowed() {
+    try {
+      AuthService.instance.requirePermission(AppAction.classerCarteEtudiant);
+      return true;
+    } on AccessDeniedException catch (e) {
+      _showSnackBar(e.message, isError: true);
+      return false;
+    }
+  }
+
+  // ── Historique ──────────────────────────────────────────────────────────
+
+  Future<void> _checkHistory() async {
+    final draft = _draft!;
+    if (!_ensureAllowed()) return;
+    _setBusy(true, "Verification de l'historique sur le serveur...");
+    try {
+      final results = await _history.fetch(draft.keysToCheck);
+      if (!mounted) return;
+      setState(() => draft.applyHistory(results, DateTime.now()));
+      final printed = draft.cards
+          .where((c) => c.historyStatus == HistoryStatus.dejaImprimee)
+          .length;
+      _showSnackBar(
+        printed == 0
+            ? 'Toutes les cartes sont inedites.'
+            : '$printed carte(s) deja imprimee(s) : decision requise.',
+      );
+    } on HistoryUnavailableException catch (e) {
+      _showSnackBar(e.message, isError: true);
+    } finally {
+      _setBusy(false);
+    }
+  }
+
+  // ── Décisions ───────────────────────────────────────────────────────────
+
+  Future<void> _askReprintReason(int index) async {
+    final controller = TextEditingController();
+    final reason = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Motif de reimpression'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          maxLength: 200,
+          decoration: const InputDecoration(
+            hintText: 'Ex : carte perdue, erreur d\'impression...',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Annuler'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, controller.text),
+            child: const Text('Valider'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (reason == null) return;
+    final error = _draft!.decide(
+      index,
+      CardDecision.reimprimer,
+      reason: reason,
+    );
+    if (error != null) {
+      _showSnackBar(error, isError: true);
+      return;
+    }
+    setState(() {});
+  }
+
+  void _setDecision(int index, CardDecision decision) {
+    final error = _draft!.decide(index, decision);
+    if (error != null) {
+      _showSnackBar(error, isError: true);
+      return;
+    }
+    setState(() {});
+  }
+
+  // ── Génération du PDF ───────────────────────────────────────────────────
+
+  Future<void> _generatePdf() async {
+    final draft = _draft!;
+    if (!_ensureAllowed()) return;
+    if (!draft.canProceed) {
+      _showSnackBar(draft.blockingIssues().first, isError: true);
+      return;
+    }
+
+    final files = draft.cardsToPrint.map((c) => File(c.sourcePath)).toList();
+    try {
+      _setBusy(true, 'Generation du PDF...');
+      final dir = await getApplicationDocumentsDirectory();
+      final pdfPath =
+          '${dir.path}/cartes_classees_${DateTime.now().millisecondsSinceEpoch}.pdf';
+      final pdfFile = await PdfService.generateCardGridPdf(files, pdfPath);
+      _setBusy(false);
+
+      final username = AuthService.instance.currentUser?.username ?? 'Inconnu';
+      final details =
+          'Generation PDF A4 avec ${files.length} cartes '
+          '(${draft.reprintCount} reimpression(s)).';
+      await DatabaseService.instance.logActivity(
+        username,
+        'Classement',
+        details,
+        count: files.length,
+      );
+      await AuthService.instance.syncActivityToFirestore(
+        'Classement',
+        details,
+        files.length,
+      );
+
+      TelegramService.instance.isConfigured().then((isConfig) {
+        if (isConfig) {
+          TelegramService.instance.sendDocument(
+            pdfFile,
+            "Rapport de classement par '$username' :\n"
+            "- Cartes : ${files.length}\n"
+            "- Reimpressions : ${draft.reprintCount}\n"
+            "- Doublons exacts ignores : ${draft.exactDuplicatesRemoved}",
+          );
+        }
+      });
+
+      if (!mounted) return;
+      await showDialog<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (ctx) => AlertDialog(
+          title: const Text('PDF genere'),
+          content: Text(
+            'Cartes : ${files.length}\n'
+            'Reimpressions : ${draft.reprintCount}\n'
+            'Doublons exacts ignores : ${draft.exactDuplicatesRemoved}',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Fermer'),
+            ),
+            ElevatedButton.icon(
+              icon: const Icon(Icons.share),
+              label: const Text('Partager le PDF'),
+              onPressed: () {
+                SharePlus.instance.share(
+                  ShareParams(files: [XFile(pdfFile.path)]),
+                );
+                Navigator.pop(ctx);
+              },
+            ),
+          ],
+        ),
+      );
+      if (mounted) Navigator.of(context).pop();
+    } catch (_) {
+      _setBusy(false);
+      _showSnackBar('Generation du PDF impossible. Reessayez.', isError: true);
+    }
+  }
+
+  // ── Interface ───────────────────────────────────────────────────────────
+
+  @override
+  Widget build(BuildContext context) {
+    final draft = _draft;
+    return Scaffold(
+      appBar: AppBar(title: const Text("Lot de cartes d'etudiant")),
+      body: Stack(
+        children: [
+          if (draft != null) _buildContent(draft),
+          if (_isBusy)
+            Container(
+              color: Colors.black38,
+              child: Center(
+                child: Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const CircularProgressIndicator(),
+                        const SizedBox(height: 16),
+                        Text(_busyMessage, textAlign: TextAlign.center),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+      bottomNavigationBar: draft == null ? null : _buildBottomBar(draft),
+    );
+  }
+
+  Widget _buildContent(StudentBatchDraft draft) {
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
+      children: [
+        Text(
+          '${draft.cards.length} carte(s) importee(s)'
+          '${draft.exactDuplicatesRemoved > 0 ? ' — ${draft.exactDuplicatesRemoved} doublon(s) exact(s) ecarte(s)' : ''}.\n'
+          'Saisissez le ${draft.idType.label.toLowerCase()} de chaque carte, '
+          "puis verifiez l'historique avant de generer le PDF.",
+          style: TextStyle(color: Colors.grey.shade700, fontSize: 13),
+        ),
+        const SizedBox(height: 12),
+        for (var i = 0; i < draft.cards.length; i++) _buildCardTile(draft, i),
+      ],
+    );
+  }
+
+  Widget _buildCardTile(StudentBatchDraft draft, int index) {
+    final card = draft.cards[index];
+    final removed = card.isRemoved;
+    return Opacity(
+      opacity: removed ? 0.5 : 1,
+      child: Card(
+        margin: const EdgeInsets.only(bottom: 12),
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  _buildThumbnail(card.sourcePath),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: TextFormField(
+                      key: ValueKey('identifiant_$index'),
+                      initialValue: card.identifierInput,
+                      enabled: !removed,
+                      textCapitalization: TextCapitalization.characters,
+                      decoration: InputDecoration(
+                        labelText: 'Carte ${index + 1} — ${draft.idType.label}',
+                        errorText: card.identifierInput.isEmpty
+                            ? null
+                            : card.identifierError,
+                        border: const OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                      onChanged: (value) =>
+                          setState(() => draft.setIdentifier(index, value)),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              _buildStatus(card),
+              _buildDecisionButtons(index, card),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildThumbnail(String path) {
+    if (FileService.isPdf(path)) {
+      return const SizedBox(
+        width: 86,
+        height: 54,
+        child: Icon(Icons.picture_as_pdf, size: 36),
+      );
+    }
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(6),
+      child: Image.file(
+        File(path),
+        width: 86,
+        height: 54,
+        fit: BoxFit.cover,
+        cacheWidth: 200,
+        errorBuilder: (_, _, _) => const SizedBox(
+          width: 86,
+          height: 54,
+          child: Icon(Icons.broken_image_outlined),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildStatus(BatchCard card) {
+    if (card.isRemoved) {
+      return _chip(Icons.remove_circle_outline, 'Retiree du lot', Colors.grey);
+    }
+    switch (card.historyStatus) {
+      case HistoryStatus.nonVerifie:
+        return _chip(
+          Icons.help_outline,
+          'Historique non verifie',
+          Colors.blueGrey,
+        );
+      case HistoryStatus.inedite:
+        return _chip(
+          Icons.fiber_new_outlined,
+          'Inedite',
+          Colors.green.shade700,
+        );
+      case HistoryStatus.dejaImprimee:
+        final h = card.history!;
+        final date = h.lastPrintedAt == null
+            ? 'date inconnue'
+            : '${h.lastPrintedAt!.day.toString().padLeft(2, '0')}/'
+                  '${h.lastPrintedAt!.month.toString().padLeft(2, '0')}/'
+                  '${h.lastPrintedAt!.year}';
+        final text =
+            'Deja imprimee ${h.printCount} fois — derniere le $date '
+            'par ${h.lastPrintedByName}'
+            '${card.decision == CardDecision.reimprimer ? '\nReimpression : ${card.reason}' : ''}';
+        return _chip(Icons.warning_amber_rounded, text, Colors.orange.shade800);
+    }
+  }
+
+  Widget _chip(IconData icon, String text, Color color) {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Icon(icon, size: 18, color: color),
+        const SizedBox(width: 6),
+        Expanded(
+          child: Text(text, style: TextStyle(color: color, fontSize: 13)),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildDecisionButtons(int index, BatchCard card) {
+    if (card.isRemoved) {
+      return Align(
+        alignment: Alignment.centerRight,
+        child: TextButton(
+          onPressed: () => _setDecision(index, CardDecision.aucune),
+          child: const Text('Remettre dans le lot'),
+        ),
+      );
+    }
+    return Wrap(
+      alignment: WrapAlignment.end,
+      spacing: 8,
+      children: [
+        TextButton(
+          onPressed: () => _setDecision(index, CardDecision.retirer),
+          child: const Text('Retirer du lot'),
+        ),
+        if (card.historyStatus == HistoryStatus.dejaImprimee)
+          OutlinedButton(
+            onPressed: () => _askReprintReason(index),
+            child: Text(
+              card.decision == CardDecision.reimprimer
+                  ? 'Modifier le motif'
+                  : 'Reimprimer (motif)',
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _buildBottomBar(StudentBatchDraft draft) {
+    final issues = draft.blockingIssues();
+    final canCheck =
+        draft.keysToCheck.isNotEmpty &&
+        draft.cardsToPrint.every((c) => c.identifier != null) &&
+        draft.duplicateIdentifiers.isEmpty;
+    return SafeArea(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (issues.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Text(
+                  issues.length == 1
+                      ? issues.first
+                      : '${issues.first} (+${issues.length - 1} autre(s))',
+                  style: TextStyle(color: Colors.red.shade700, fontSize: 12),
+                ),
+              ),
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton.icon(
+                    icon: const Icon(Icons.cloud_sync_outlined),
+                    label: const Text('Verifier'),
+                    onPressed: _isBusy || !canCheck ? null : _checkHistory,
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: ElevatedButton.icon(
+                    icon: const Icon(Icons.picture_as_pdf),
+                    label: const Text('Generer le PDF'),
+                    onPressed: _isBusy || issues.isNotEmpty
+                        ? null
+                        : _generatePdf,
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}

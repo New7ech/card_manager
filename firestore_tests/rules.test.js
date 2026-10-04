@@ -57,6 +57,11 @@ beforeEach(async () => {
         stats: { classement: 5, duplication: 5, ocr: 5 },
       });
     }
+    await fs.doc('cards/matricule_ETU-0001').set({
+      printCount: 1,
+      lastPrintedAt: Timestamp.now(),
+      lastPrintedByName: 'amina_diallo',
+    });
     await fs.doc('activity_feed/existant').set({
       userId: 'user1',
       username: 'amina_diallo',
@@ -281,5 +286,33 @@ describe('activity_feed', () => {
     await assertSucceeds(db('admin1').collection('activity_feed').get());
     await assertFails(db('user1').collection('activity_feed').get());
     await assertFails(db('adminBloque').collection('activity_feed').get());
+  });
+});
+
+describe('cards : historique central', () => {
+  test('user et admin lisent une carte par son identifiant, y compris inexistante', async () => {
+    for (const uid of ['user1', 'admin1']) {
+      await assertSucceeds(db(uid).doc('cards/matricule_ETU-0001').get());
+      await assertSucceeds(db(uid).doc('cards/matricule_INCONNU').get());
+    }
+  });
+
+  test('imprimerie, sans role, bloque ou anonyme : aucune lecture', async () => {
+    for (const uid of ['imp1', 'sansRole', 'roleInconnu', 'adminBloque', null]) {
+      await assertFails(db(uid).doc('cards/matricule_ETU-0001').get());
+    }
+  });
+
+  test("seul un admin liste l'historique", async () => {
+    await assertSucceeds(db('admin1').collection('cards').get());
+    await assertFails(db('user1').collection('cards').get());
+  });
+
+  test('aucune ecriture client, meme admin', async () => {
+    for (const uid of ['user1', 'admin1']) {
+      await assertFails(db(uid).doc('cards/matricule_ETU-0002').set({ printCount: 0 }));
+      await assertFails(db(uid).doc('cards/matricule_ETU-0001').update({ printCount: 0 }));
+      await assertFails(db(uid).doc('cards/matricule_ETU-0001').delete());
+    }
   });
 });

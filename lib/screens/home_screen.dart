@@ -17,6 +17,7 @@ import '../core/services/role_policy.dart';
 import '../core/services/telegram_service.dart';
 import 'admin_screen.dart';
 import 'role_guard.dart';
+import 'student_batch_screen.dart';
 
 const _logoAsset = 'assets/images/card_manager_logo.png';
 
@@ -108,74 +109,20 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
     }
   }
 
+  // « Classer carte d'étudiant » : import puis écran de lot (identification,
+  // historique central, décisions de réimpression, PDF).
   Future<void> _handleClasser() async {
     if (!_ensureAllowed(AppAction.classerCarteEtudiant)) return;
     final files = await _pickImages();
-    if (files == null) return;
-    try {
-      _setLoading(true, 'Analyse des doublons...');
-      final result = await HashService.processDuplicates(
-        files,
-        onProgress: (d, t) => _setLoading(true, 'Hash : $d / $t images...'),
-      );
-
-      if (result.uniqueFiles.isEmpty) {
-        _setLoading(false);
-        _showSnackBar('Aucune image valide à traiter.');
-        return;
-      }
-
-      _setLoading(true, 'Génération du PDF...');
-      final dir = await getApplicationDocumentsDirectory();
-      final pdfPath =
-          '${dir.path}/cartes_classees_${DateTime.now().millisecondsSinceEpoch}.pdf';
-      final pdfFile = await PdfService.generateCardGridPdf(
-        result.uniqueFiles,
-        pdfPath,
-      );
-
-      _setLoading(false);
-      if (!mounted) return;
-
-      // Log activity
-      final currentUser = AuthService.instance.currentUser;
-      final username = currentUser?.username ?? 'Inconnu';
-      final details =
-          'Generation PDF A4 avec ${result.uniqueFiles.length} fichiers uniques.';
-      await DatabaseService.instance.logActivity(
-        username,
-        'Classement',
-        details,
-        count: result.uniqueFiles.length,
-      );
-      await AuthService.instance.syncActivityToFirestore(
-        'Classement',
-        details,
-        result.uniqueFiles.length,
-      );
-
-      // Async send to Telegram
-      TelegramService.instance.isConfigured().then((isConfig) {
-        if (isConfig) {
-          TelegramService.instance.sendDocument(
-            pdfFile,
-            "Rapport de classement par '$username' :\n"
-            "- Fichiers uniques : ${result.uniqueFiles.length}\n"
-            "- Doublons ignores : ${result.duplicates.length}",
-          );
-        }
-      });
-
-      _showCompletionDialog(
-        title: 'Classement terminé',
-        content:
-            'Fichiers uniques : ${result.uniqueFiles.length}\nDoublons ignorés : ${result.duplicates.length}',
-        fileToShare: pdfFile,
-      );
-    } catch (e) {
-      _setLoading(false);
-      _showSnackBar(_friendlyError(e));
-    }
+    if (files == null || !mounted) return;
+    await Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => RoleGuard(
+          action: AppAction.classerCarteEtudiant,
+          child: StudentBatchScreen(files: files),
+        ),
+      ),
+    );
   }
 
   Future<void> _handleDoublons() async {

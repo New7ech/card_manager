@@ -17,8 +17,9 @@ Cloud Functions (formule Blaze) pour les écritures sensibles (rôles)
 
 Outil interne utilisé par des employés pour :
 
-- Scanner/importer des photos de cartes, dédupliquer par hash, générer un PDF planche A4
-  (action **Classement**).
+- Scanner/importer des photos de cartes d'étudiant, identifier chaque carte (matricule), vérifier
+  l'historique central des impressions, décider explicitement des réimpressions, générer un PDF
+  planche A4 (action **Classement**, « Classer carte d'étudiant »).
 - Dupliquer une carte unique en N copies pour impression (action **Duplication**).
 - Scanner un PDF multi-pages via OCR natif Android pour en extraire les cartes/noms
   (action **OCR**).
@@ -45,6 +46,9 @@ lib/
 ├── core/services/     # Singletons métier, appelés directement depuis les écrans (pas d'injection de dépendances) :
 │   ├── auth_service.dart        # AuthService.instance — Firebase Auth + profils Firestore, profileChanges, requirePermission
 │   ├── role_policy.dart         # AppRole / AppAction / RolePolicy — matrice des droits (Dart pur, testable)
+│   ├── card_identifier.dart     # CardIdentifier — matricule/QR/code-barres normalisé, clé cards/{key}
+│   ├── print_history_service.dart # PrintHistoryService — lecture de cards/{key} SUR LE SERVEUR uniquement
+│   ├── student_batch.dart       # StudentBatchDraft — brouillon de lot, décisions, blocages (Dart pur)
 │   ├── database_service.dart    # DatabaseService.instance — logs/stats JSON locaux, ActivityLog
 │   ├── telegram_service.dart    # TelegramService.instance — notifications Bot API
 │   ├── hash_service.dart        # Déduplication d'images par hash
@@ -54,6 +58,7 @@ lib/
 │   ├── login_screen.dart / register_screen.dart
 │   ├── home_screen.dart         # Contient MainMenuScreen (menu filtré par rôle + zone Maintenance admin)
 │   ├── role_guard.dart          # RoleGuard — garde de route, réévaluée en temps réel
+│   ├── student_batch_screen.dart # « Classer carte d'étudiant » : identification, historique, décisions, PDF
 │   └── admin_screen.dart        # Panneau d'administration (TabBarView)
 └── main.dart           # Point d'entrée : init Firebase, init DatabaseService, routage via Firebase Auth,
                         # surveillance temps réel de users/{uid} (statut + rôle)
@@ -123,6 +128,24 @@ explicite.
   propres actions ; un admin ne modifie que `status` / remise à zéro des `stats` d'un **autre**
   compte ; aucune suppression physique de profil ; `activity_feed` en ajout seul, horodatage
   serveur obligatoire, action limitée au rôle.
+
+## 🪪 Identification des cartes et historique central
+
+- Chaque carte d'étudiant est identifiée par un `CardIdentifier` (aujourd'hui : **matricule saisi
+  ou corrigé à la main, obligatoire** ; l'OCR n'extrait que nom/prénom et aucun QR/code-barres
+  n'est lu). Nom + prénom ne servent **jamais** de clé.
+- Historique central Firestore `cards/{type_valeurEncodée}` (ex. `matricule_ETU-0001`) :
+  `printCount`, `firstPrintedAt`, `lastPrintedAt`, `lastPrintedByUid`, `lastPrintedByName`,
+  `lastBatchId`. Aucun nom d'étudiant. Lecture par clé pour `user`/`admin`, listing admin seul,
+  **aucune écriture client** (écrit uniquement par la confirmation côté serveur).
+- Avant tout PDF, `PrintHistoryService.fetch` lit l'historique avec `Source.server` : hors ligne
+  ou en cas d'échec partiel, rien n'est déclaré « inédit » et la suite est bloquée.
+- `StudentBatchDraft.blockingIssues()` bloque tant qu'une carte : n'a pas d'identifiant valide, a
+  un identifiant en double dans le lot, n'a pas été vérifiée, ou est déjà imprimée sans décision
+  (`retirer` ou `reimprimer` avec motif non vide). `attenteApprobation` est prévu pour un futur
+  circuit d'approbation admin et reste bloquant.
+- La déduplication MD5 (`HashService`) n'écarte que les doublons exacts d'un même lot ; ce n'est pas
+  une protection contre les réimpressions.
 
 ## 📊 Journal d'activité (`ActivityLog`)
 
