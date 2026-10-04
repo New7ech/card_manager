@@ -95,7 +95,9 @@ class BatchService {
   void _requireTransition(BatchStatus from, BatchStatus to) {
     AuthService.instance.requirePermission(AppAction.classerCarteEtudiant);
     if (!BatchStateMachine.canTransition(from, to)) {
-      throw BatchException('Transition refusee : ${from.label} -> ${to.label}.');
+      throw BatchException(
+        'Transition refusee : ${from.label} -> ${to.label}.',
+      );
     }
   }
 
@@ -162,6 +164,29 @@ class BatchService {
       reprints: (response['reprints'] as num?)?.toInt() ?? 0,
       conflicts: List<String>.from(response['conflicts'] as List? ?? const []),
     );
+  }
+
+  /// Rapport (« Envoyer le rapport ») : envoyé par le serveur aux
+  /// destinataires autorisés. Idempotent : un nouvel appel ne renvoie qu'aux
+  /// destinataires en échec. Retourne un message affichable.
+  Future<String> sendReport(String batchId, {String kind = 'final'}) async {
+    if (kind == 'audit') {
+      AuthService.instance.requirePermission(AppAction.administration);
+    } else {
+      AuthService.instance.requirePermission(AppAction.classerCarteEtudiant);
+    }
+    final response = await _invoke('sendReport', {
+      'batchId': batchId,
+      'kind': kind,
+    });
+    return switch (response['status']) {
+      'sent' => 'Rapport envoye.',
+      'already_sent' => 'Rapport deja envoye : aucun doublon.',
+      'in_progress' => 'Envoi deja en cours.',
+      _ =>
+        "Echec de l'envoi du rapport : il est journalise et visible des "
+            'administrateurs.',
+    };
   }
 
   /// « Classer carte de visite » : trace la duplication sur le serveur avant

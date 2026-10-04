@@ -24,7 +24,8 @@ Outil interne utilisé par des employés pour :
   visite », rôle `imprimerie` ou `admin`), chaque duplication étant tracée côté serveur.
 - Scanner un PDF multi-pages via OCR natif Android pour en extraire les cartes/noms
   (action **OCR**).
-- Recevoir automatiquement un rapport (PDF et/ou message) sur Telegram après chaque action.
+- Prévenir automatiquement les administrateurs (rapport d'audit Telegram envoyé par le serveur) à
+  chaque impression confirmée, et permettre à l'opérateur d'envoyer un rapport final.
 
 ## 🔧 Stack technique réelle
 
@@ -34,11 +35,11 @@ Outil interne utilisé par des employés pour :
 | Persistance | Journal d'activité détaillé **100% local** dans `app_db.json` (chemin via `path_provider` → `getApplicationSupportDirectory()`), lu/écrit par `DatabaseService` (singleton `.instance`). Les profils utilisateurs et les statistiques multi-utilisateurs du tableau de bord sont dans Firestore (`users/{uid}`, `users/{uid}.stats`, `activity_feed`). Pas de Hive, pas de SQLite. |
 | Authentification | Firebase Auth via `AuthService` (singleton `.instance`) : Email/Password avec email synthétique déterministe `${username.trim().toLowerCase()}@cardmanager.internal`, et connexion Google via `google_sign_in`. La session est restaurée par Firebase Auth (`currentUser` / `authStateChanges()`), sans expiration 24h maison. |
 | Cloud / backend | Firebase est utilisé pour Auth + Firestore des comptes/rôles/statuts et des agrégats d'activité du tableau de bord (`users/{uid}.stats`, `activity_feed`). Cloud Functions (`functions/`, Node 22, appelées via le package `cloud_functions`) pour les écritures que le client ne doit pas faire lui-même : `setUserRole`, `submitBatch`,
-`transitionBatch`, `confirmBatch`, `recordDuplication`. Pas d'API REST propre à l'app. Autre communication externe : Telegram Bot API (`TelegramService`, via le package `http`) pour les notifications. |
+`transitionBatch`, `confirmBatch`, `recordDuplication`, `sendReport`, et les déclencheurs `onBatchConfirmed`, `onUserCreated`, `purgeRetention` (quotidien). Pas d'API REST propre à l'app. Telegram Bot API appelée **uniquement par les Cloud Functions** (token dans Secret Manager : `TELEGRAM_BOT_TOKEN`) ; l'application n'appelle plus jamais Telegram. |
 | OCR | Pont natif Android via `MethodChannel('com.cardmanager.card_manager/ocr')` (traitement Kotlin + Tesseract côté natif, hors du code Dart). |
 | PDF | Packages `pdf` (génération) + `pdfx` (rendu/preview). |
 | Sélection de fichiers | `image_picker`, `file_picker`. |
-| Sécurité | Firebase Auth hash les mots de passe côté serveur. `flutter_secure_storage` reste utilisé pour la configuration Telegram, `crypto` pour les hashes de doublons dans `HashService`, `permission_handler` pour les permissions locales. |
+| Sécurité | Firebase Auth hash les mots de passe côté serveur. `flutter_secure_storage` ne sert plus qu'à effacer au démarrage le token Telegram stocké par les anciennes versions (`TelegramService.purgeLegacyLocalConfig`), `crypto` pour les hashes de doublons dans `HashService`, `permission_handler` pour les permissions locales. |
 | UI | Material 3, `ColorScheme.fromSeed(seedColor: 0xFF1E3A8A)` — primaire bleu nuit `0xFF1E3A8A`, secondaire vert émeraude `0xFF10B981`. Textes et commentaires en français. |
 
 ## 🏗️ Architecture
@@ -54,7 +55,7 @@ lib/
 │   ├── batch_state.dart         # BatchStatus / BatchStateMachine — miroir de functions/batch_state.js
 │   ├── batch_service.dart       # BatchService.instance — transitions de lot via Cloud Functions
 │   ├── database_service.dart    # DatabaseService.instance — logs/stats JSON locaux, ActivityLog
-│   ├── telegram_service.dart    # TelegramService.instance — notifications Bot API
+│   ├── telegram_service.dart    # TelegramService.instance — purge du token local des anciennes versions
 │   ├── hash_service.dart        # Déduplication d'images par hash
 │   ├── pdf_service.dart         # Génération des planches PDF
 │   └── file_service.dart
@@ -64,11 +65,15 @@ lib/
 │   ├── role_guard.dart          # RoleGuard — garde de route, réévaluée en temps réel
 │   ├── student_batch_screen.dart # « Classer carte d'étudiant » : identification, historique, décisions, cycle du lot
 │   ├── my_batches_screen.dart   # « Mes lots en cours » : confirmer / annuler un lot non terminé
+│   ├── admin_history_tab.dart   # Onglet admin « Historique » : impressions par carte / par opérateur
+│   ├── admin_reports_tab.dart   # Onglet admin « Rapports » : destinataires, envois, nouvelle tentative
+│   ├── traceability_notice.dart # Mention de transparence (icône « Traçabilité » du menu)
 │   └── admin_screen.dart        # Panneau d'administration (TabBarView)
 └── main.dart           # Point d'entrée : init Firebase, init DatabaseService, routage via Firebase Auth,
                         # surveillance temps réel de users/{uid} (statut + rôle)
-functions/              # Cloud Functions (Node) : index.js (déclarations onCall), roles.js, batch_state.js,
-                        # batches.js (règles métier pures), batch_ops.js (transactions Firestore), test/
+functions/              # Cloud Functions (Node) : index.js (déclarations), roles.js, batch_state.js,
+                        # batches.js (règles métier pures), batch_ops.js (transactions Firestore),
+                        # reports.js (rapports idempotents), retention.js (purge 4 mois), test/
 firestore_tests/        # Tests des règles Firestore sur l'émulateur (dev uniquement)
 firestore.rules         # Règles Firestore (source de vérité côté serveur)
 ```
@@ -212,15 +217,41 @@ Actions connues : `'Connexion'`, `'Deconnexion'`, `'Echec Connexion'`, `'Blocage
 d'un lot confirmé), `'Impression'` (Firestore : lot confirmé), `'Duplication'` (copies générées),
 `'OCR'` (cartes scannées).
 
+## 📨 Rapports et rétention
+
+- Destinataires : collection `report_recipients` (`label`, `chatId`, `kinds` ⊂ {`audit`, `final`},
+  `active`), vide au départ, gérée uniquement par les admins (onglet **Rapports**). Le token n'est
+  jamais dans Firestore, le dépôt ou les appareils.
+- **Audit automatique** : `onBatchConfirmed` envoie le rapport aux destinataires `audit` dès qu'un
+  lot passe en `impression_confirmee`, sans action de l'opérateur.
+- **Rapport final** : bouton « Envoyer le rapport » (lot confirmé ou annulé) → `sendReport`
+  (`kind: 'final'`), en une opération vers les destinataires `final`.
+- Contenu minimal : lot, opérateur (nom d'utilisateur), dates (UTC), statut, nombre de cartes,
+  réimpressions (identifiant + motif), cartes retirées, conflits, état du rapport d'audit. Ni nom
+  d'étudiant, ni photo, ni PDF ; les cartes inédites ne sont pas listées.
+- Idempotence : `report_dispatches/{batchId}_{kind}` (`sentTo`, bail `leaseUntil`) ; une nouvelle
+  tentative ne renvoie qu'aux destinataires en échec. Tout échec (aucun destinataire, token absent,
+  refus Telegram) passe en `status: 'failed'` + entrée `'Echec Rapport'` dans `activity_feed` ;
+  les admins relancent depuis l'onglet **Rapports**.
+- `onUserCreated` prévient les destinataires `audit` qu'un nouveau compte attend un rôle.
+- **Rétention (4 mois)** : `purgeRetention` (chaque jour, 03:00 UTC) supprime lots, `print_events`,
+  `duplication_events`, `report_dispatches` et `activity_feed` de plus de 120 jours, et efface
+  l'opérateur et le lot des `cards` dont la dernière impression a plus de 120 jours. Reste sans
+  limite : identifiant, `printCount`, dates de première/dernière impression. Le journal local
+  `app_db.json` n'est pas concerné (fenêtre de 2000 entrées par appareil).
+- Transparence : mention accessible par l'icône « Traçabilité » du menu, jamais imposée pendant le
+  travail (`traceability_notice.dart`).
+
 ## 🧭 Panneau admin (`AdminScreen`, `lib/screens/admin_screen.dart`)
 
-Onglets (4) : **Tableau de bord** (StreamBuilder Firestore sur `users` pour les KPIs/top classeurs
+Onglets (5) : **Tableau de bord** (StreamBuilder Firestore sur `users` pour les KPIs/top classeurs
 via `users/{uid}.stats`, et sur `activity_feed` pour l'activité récente multi-utilisateurs),
 **Utilisateurs** (StreamBuilder Firestore sur `users`, blocage/déblocage, choix du rôle parmi
 `admin`/`imprimerie`/`user` via `setUserRole`,
 suppression logique via `status: 'deleted'`, remise a zero des compteurs `users/{uid}.stats`),
-**Telegram** (configuration du bot), **Journal** (historique
-local par appareil, via `DatabaseService.logs`, non synchronisé Firestore).
+**Historique** (impressions par matricule ou par opérateur, lues sur le serveur), **Rapports**
+(destinataires autorisés, envois récents, nouvelle tentative), **Journal** (historique local par
+appareil, via `DatabaseService.logs`, non synchronisé Firestore).
 
 ## 🛠️ Commandes utiles
 
@@ -234,7 +265,11 @@ flutter analyze
 # Cloud Functions : tests unitaires puis déploiement (formule Blaze)
 npm --prefix functions install
 npm --prefix functions test
+firebase functions:secrets:set TELEGRAM_BOT_TOKEN   # saisi au clavier, jamais committé
 firebase deploy --only functions,firestore:rules,firestore:indexes
+
+# Transactions, rapports et rétention sur l'émulateur
+firebase emulators:exec --only firestore --project demo-card-manager "npm --prefix functions run test:emulator"
 
 # Règles Firestore sur l'émulateur (Java requis), comptes fictifs
 npm --prefix firestore_tests install
@@ -245,8 +280,8 @@ firebase emulators:exec --only firestore --project demo-card-manager "npm --pref
 
 - Respecter le style existant : commentaires et textes UI en français, `StatefulWidget`/`setState`
   uniquement (pas de nouvelle lib de state management).
-- Ne jamais committer de secrets (token Telegram, futures clés API tierces) — suivre le pattern déjà
-  en place dans `telegram_service.dart`.
+- Ne jamais committer de secrets (token Telegram, futures clés API tierces) : ils vont dans Secret
+  Manager (`defineSecret` dans `functions/index.js`), jamais dans le dépôt, Firestore ou l'app.
 - Ne pas réintroduire de stockage local des mots de passe ni de session maison : les comptes passent
   par Firebase Auth, et les rôles/statuts par Firestore `users/{uid}`.
 - Toute nouvelle métrique doit passer par le champ structuré `count` de `ActivityLog`, jamais

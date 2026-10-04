@@ -15,11 +15,11 @@ import '../core/services/auth_service.dart';
 import '../core/services/batch_service.dart';
 import '../core/services/database_service.dart';
 import '../core/services/role_policy.dart';
-import '../core/services/telegram_service.dart';
 import 'admin_screen.dart';
 import 'my_batches_screen.dart';
 import 'role_guard.dart';
 import 'student_batch_screen.dart';
+import 'traceability_notice.dart';
 
 const _logoAsset = 'assets/images/card_manager_logo.png';
 
@@ -260,19 +260,6 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
         'Nettoyage de doublons dans: ${selection.root.path}. ${result.duplicates.length} doublons traites.',
       );
 
-      // Async send to Telegram
-      TelegramService.instance.isConfigured().then((isConfig) {
-        if (isConfig) {
-          TelegramService.instance.sendMessage(
-            "Rapport de nettoyage de doublons par '$username' :\n"
-            "- Dossier : ${selection?.root.path}\n"
-            "- Fichiers analyses : ${selection?.files.length}\n"
-            "- Uniques conserves : ${result.uniqueFiles.length}\n"
-            "- Doublons ${canRemoveOriginals ? 'supprimes' : 'copies'} : ${moveResult.moved} / ${result.duplicates.length}",
-          );
-        }
-      });
-
       final ok = moveResult.errors.isEmpty;
       if (!mounted) return;
       showDialog(
@@ -393,18 +380,6 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
         count: count,
       );
 
-      // Async send to Telegram
-      TelegramService.instance.isConfigured().then((isConfig) {
-        if (isConfig) {
-          TelegramService.instance.sendDocument(
-            pdfFile,
-            "Rapport de duplication par '$username' :\n"
-            "- Copies : $count\n"
-            "- Source : ${files.first.path.split(Platform.pathSeparator).last}",
-          );
-        }
-      });
-
       _showCompletionDialog(
         title: 'Duplication terminée',
         content: 'Un PDF avec $count copies de votre carte a été généré.',
@@ -453,18 +428,6 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
       count: total,
     );
     AuthService.instance.syncActivityToFirestore('OCR', details, total);
-
-    // Async send to Telegram
-    TelegramService.instance.isConfigured().then((isConfig) {
-      if (isConfig) {
-        TelegramService.instance.sendMessage(
-          "Rapport d'extraction OCR par '$username' :\n"
-          "- Cartes scannees : $total\n"
-          "- Etudiants reconnus : ${students.length}\n\n"
-          "$reportText",
-        );
-      }
-    });
 
     showDialog(
       context: context,
@@ -735,6 +698,14 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
                         });
                   },
                 ),
+              IconButton(
+                icon: Icon(
+                  Icons.policy_outlined,
+                  color: Colors.blueGrey.shade600,
+                ),
+                tooltip: 'Tracabilite',
+                onPressed: () => showTraceabilityNotice(context),
+              ),
               IconButton(
                 icon: const Icon(Icons.logout, color: Colors.red),
                 tooltip: 'Deconnexion',

@@ -141,8 +141,36 @@ service cloud.firestore {
       allow create, update, delete: if false;
     }
 
+    // ── Rapports ─────────────────────────────────────────────────────────
+    // Destinataires : liste centralisée, gérée uniquement par les admins.
+    // Le token Telegram n'est jamais dans Firestore (Secret Manager).
+
+    function validRecipient() {
+      let d = request.resource.data;
+      return d.keys().hasOnly(['label', 'chatId', 'kinds', 'active', 'createdAt', 'updatedAt'])
+        && d.label is string && d.label.size() > 0 && d.label.size() <= 60
+        && d.chatId is string
+        && d.chatId.matches('^(-?[0-9]{1,20}|@[A-Za-z0-9_]{5,32})$')
+        && d.kinds is list && d.kinds.size() > 0 && d.kinds.hasOnly(['audit', 'final'])
+        && d.active is bool;
+    }
+
+    match /report_recipients/{recipientId} {
+      allow get, list: if isAdmin();
+      allow create, update: if isAdmin() && validRecipient();
+      allow delete: if isAdmin();
+    }
+
+    // Envois de rapports (idempotence, échecs) : écrits par le serveur.
+    match /report_dispatches/{dispatchId} {
+      allow get, list: if isAdmin()
+        || (isActive() && resource.data.ownerUid == request.auth.uid);
+      allow create, update, delete: if false;
+    }
+
     // ── activity_feed ────────────────────────────────────────────────────
-    // 'Impression', 'Duplication' et 'Modif Role' : écrits par le serveur.
+    // 'Impression', 'Duplication', 'Modif Role', 'Echec Rapport' : écrits
+    // par le serveur.
 
     function feedActionOk(action, count) {
       return (action == 'OCR' && canMaintenance() && count is int && count >= 0)

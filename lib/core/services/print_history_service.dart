@@ -18,7 +18,10 @@ class PrintHistoryEntry {
     return PrintHistoryEntry(
       printCount: rawCount is num ? rawCount.toInt() : 0,
       lastPrintedAt: rawDate is Timestamp ? rawDate.toDate() : null,
-      lastPrintedByName: data['lastPrintedByName']?.toString() ?? 'Inconnu',
+      // Effacé après 4 mois (rétention) : seule la trace minimale reste.
+      lastPrintedByName:
+          data['lastPrintedByName']?.toString() ??
+          'operateur non conserve (plus de 4 mois)',
     );
   }
 }

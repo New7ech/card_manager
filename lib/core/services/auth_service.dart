@@ -9,7 +9,6 @@ import 'package:google_sign_in/google_sign_in.dart';
 
 import 'database_service.dart';
 import 'role_policy.dart';
-import 'telegram_service.dart';
 
 String _usernameToEmail(String username) =>
     '${username.trim().toLowerCase()}@cardmanager.internal';
@@ -347,17 +346,6 @@ class AuthService {
         'Nouveau compte cree et active.',
       );
 
-      TelegramService.instance.isConfigured().then((isConfig) {
-        if (isConfig) {
-          TelegramService.instance.sendMessage(
-            "**Nouvelle inscription d'utilisateur**\n"
-            "- Nom d'utilisateur : ${user.username}\n"
-            "- Statut : Actif, role a attribuer par un administrateur\n"
-            "- Date : ${now.day.toString().padLeft(2, '0')}/${now.month.toString().padLeft(2, '0')}/${now.year}",
-          );
-        }
-      });
-
       return AuthResult(
         success: true,
         message: 'Compte cree avec succes.',
@@ -411,20 +399,7 @@ class AuthService {
             ? 'Nouveau compte Google cree et active.'
             : 'Utilisateur connecte avec Google.',
       );
-
-      if (profileResult.created) {
-        final now = DateTime.now();
-        TelegramService.instance.isConfigured().then((isConfig) {
-          if (isConfig) {
-            TelegramService.instance.sendMessage(
-              "**Nouvelle inscription Google**\n"
-              "- Nom d'utilisateur : ${user.username}\n"
-              "- Statut : Actif, role a attribuer par un administrateur\n"
-              "- Date : ${now.day.toString().padLeft(2, '0')}/${now.month.toString().padLeft(2, '0')}/${now.year}",
-            );
-          }
-        });
-      }
+      // Notification « nouveau compte » : Cloud Function onUserCreated.
 
       return AuthResult(
         success: true,

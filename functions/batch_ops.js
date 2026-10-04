@@ -190,6 +190,8 @@ async function confirmBatch(db, callerUid, data) {
           lastPrintedByUid: batch.ownerUid,
           lastPrintedByName: batch.ownerName,
           lastBatchId: ref.id,
+          // Effacés après 4 mois par purgeRetention (voir retention.js).
+          hasOperator: true,
         },
         { merge: true },
       );

@@ -7,6 +7,7 @@ import 'package:firebase_core/firebase_core.dart';
 import 'core/services/auth_service.dart';
 import 'core/services/database_service.dart';
 import 'core/services/role_policy.dart';
+import 'core/services/telegram_service.dart';
 import 'firebase_options.dart';
 import 'screens/login_screen.dart';
 import 'screens/home_screen.dart';
@@ -18,6 +19,9 @@ void main() async {
 
   // Initialize local JSON database for activity logs.
   await DatabaseService.instance.init();
+
+  // Le token Telegram ne doit plus jamais résider sur un appareil.
+  await TelegramService.instance.purgeLegacyLocalConfig();
 
   runApp(const CardManagerApp());
 }

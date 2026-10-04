@@ -1,9 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import '../core/services/database_service.dart';
-import '../core/services/telegram_service.dart';
 import '../core/services/auth_service.dart';
 import '../core/services/role_policy.dart';
+import 'admin_history_tab.dart';
+import 'admin_reports_tab.dart';
 
 class _DashboardUserStats {
   final int activeUsers;
@@ -49,37 +50,6 @@ class AdminScreen extends StatefulWidget {
 }
 
 class _AdminScreenState extends State<AdminScreen> {
-  final _telegramFormKey = GlobalKey<FormState>();
-  final _tokenController = TextEditingController();
-  final _chatIdController = TextEditingController();
-
-  bool _isTestingConnection = false;
-  bool _isLoadingConfig = true;
-
-  @override
-  void initState() {
-    super.initState();
-    _loadTelegramConfig();
-  }
-
-  Future<void> _loadTelegramConfig() async {
-    final config = await TelegramService.instance.getConfig();
-    if (mounted) {
-      setState(() {
-        _tokenController.text = config['token'] ?? '';
-        _chatIdController.text = config['chatId'] ?? '';
-        _isLoadingConfig = false;
-      });
-    }
-  }
-
-  @override
-  void dispose() {
-    _tokenController.dispose();
-    _chatIdController.dispose();
-    super.dispose();
-  }
-
   void _showSnackBar(String message, {bool isError = false}) {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
@@ -318,47 +288,6 @@ class _AdminScreenState extends State<AdminScreen> {
     }
   }
 
-  // --- ACTIONS TELEGRAM ---
-
-  Future<void> _handleSaveTelegram() async {
-    if (!_telegramFormKey.currentState!.validate()) return;
-    final token = _tokenController.text.trim();
-    final chatId = _chatIdController.text.trim();
-
-    await TelegramService.instance.saveConfig(token, chatId);
-    await DatabaseService.instance.logActivity(
-      AuthService.instance.currentUser?.username ?? 'admin',
-      'Config Telegram',
-      'Sauvegarde de la configuration Telegram.',
-    );
-    _showSnackBar('Configuration Telegram sauvegardee avec succes !');
-  }
-
-  Future<void> _handleTestTelegram() async {
-    if (!_telegramFormKey.currentState!.validate()) return;
-    setState(() {
-      _isTestingConnection = true;
-    });
-
-    final token = _tokenController.text.trim();
-    final chatId = _chatIdController.text.trim();
-
-    final ok = await TelegramService.instance.testConnection(token, chatId);
-
-    setState(() {
-      _isTestingConnection = false;
-    });
-
-    if (ok) {
-      _showSnackBar('Connexion reussie ! Verifiez votre canal/chat Telegram.');
-    } else {
-      _showSnackBar(
-        'Echec de la connexion. Verifiez le Token et le Chat ID.',
-        isError: true,
-      );
-    }
-  }
-
   // --- UI BUILDERS ---
 
   @override
@@ -366,7 +295,7 @@ class _AdminScreenState extends State<AdminScreen> {
     final primary = Theme.of(context).colorScheme.primary;
 
     return DefaultTabController(
-      length: 4,
+      length: 5,
       child: Scaffold(
         appBar: AppBar(
           title: const Text('Panneau d\'Administration'),
@@ -380,7 +309,8 @@ class _AdminScreenState extends State<AdminScreen> {
             tabs: [
               Tab(icon: Icon(Icons.dashboard_rounded), text: 'Tableau de bord'),
               Tab(icon: Icon(Icons.people), text: 'Utilisateurs'),
-              Tab(icon: Icon(Icons.telegram), text: 'Telegram'),
+              Tab(icon: Icon(Icons.manage_search), text: 'Historique'),
+              Tab(icon: Icon(Icons.outgoing_mail), text: 'Rapports'),
               Tab(icon: Icon(Icons.history), text: 'Journal'),
             ],
           ),
@@ -391,7 +321,8 @@ class _AdminScreenState extends State<AdminScreen> {
             children: [
               _buildDashboardTab(),
               _buildUsersTab(),
-              _buildTelegramTab(),
+              const AdminHistoryTab(),
+              const AdminReportsTab(),
               _buildLogsTab(),
             ],
           ),
@@ -1348,152 +1279,6 @@ class _AdminScreenState extends State<AdminScreen> {
           },
         );
       },
-    );
-  }
-
-  Widget _buildTelegramTab() {
-    if (_isLoadingConfig) {
-      return const Center(child: CircularProgressIndicator());
-    }
-
-    final primary = Theme.of(context).colorScheme.primary;
-
-    return SingleChildScrollView(
-      padding: const EdgeInsets.all(24),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Card(
-            elevation: 4,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(16),
-            ),
-            child: Padding(
-              padding: const EdgeInsets.all(20.0),
-              child: Form(
-                key: _telegramFormKey,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const Row(
-                      children: [
-                        Icon(Icons.telegram, color: Colors.blue, size: 28),
-                        SizedBox(width: 8),
-                        Text(
-                          'Configuration Bot Telegram',
-                          style: TextStyle(
-                            fontWeight: FontWeight.bold,
-                            fontSize: 18,
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    const Text(
-                      'Renseignez ici le Token et le Chat ID du bot Telegram pour l\'envoi automatique et silencieux des rapports. Les donnees sont chiffrees sur votre appareil.',
-                      style: TextStyle(color: Colors.black54, fontSize: 13),
-                    ),
-                    const SizedBox(height: 24),
-                    TextFormField(
-                      controller: _tokenController,
-                      obscureText: true,
-                      decoration: InputDecoration(
-                        labelText: 'Bot Token',
-                        hintText: 'Ex: 123456789:ABCdefGhIJKlmNoPQ...',
-                        prefixIcon: const Icon(Icons.vpn_key_outlined),
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                      ),
-                      validator: (v) =>
-                          v!.isEmpty ? 'Veuillez renseigner le token' : null,
-                    ),
-                    const SizedBox(height: 16),
-                    TextFormField(
-                      controller: _chatIdController,
-                      decoration: InputDecoration(
-                        labelText: 'Chat ID / Canal ID',
-                        hintText: 'Ex: -100123456789 ou 987654321',
-                        prefixIcon: const Icon(Icons.chat_bubble_outline),
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                      ),
-                      validator: (v) =>
-                          v!.isEmpty ? 'Veuillez renseigner le chat ID' : null,
-                    ),
-                    const SizedBox(height: 24),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: OutlinedButton.icon(
-                            style: OutlinedButton.styleFrom(
-                              padding: const EdgeInsets.symmetric(vertical: 14),
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(12),
-                              ),
-                            ),
-                            icon: _isTestingConnection
-                                ? const SizedBox(
-                                    width: 20,
-                                    height: 20,
-                                    child: CircularProgressIndicator(
-                                      strokeWidth: 2,
-                                    ),
-                                  )
-                                : const Icon(Icons.bolt),
-                            label: const Text('Tester la connexion'),
-                            onPressed: _isTestingConnection
-                                ? null
-                                : _handleTestTelegram,
-                          ),
-                        ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: ElevatedButton.icon(
-                            style: ElevatedButton.styleFrom(
-                              backgroundColor: primary,
-                              foregroundColor: Colors.white,
-                              padding: const EdgeInsets.symmetric(vertical: 14),
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(12),
-                              ),
-                            ),
-                            icon: const Icon(Icons.save),
-                            label: const Text('Sauvegarder'),
-                            onPressed: _handleSaveTelegram,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(height: 20),
-          Container(
-            padding: const EdgeInsets.all(16),
-            decoration: BoxDecoration(
-              color: Colors.blue.shade50,
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: Colors.blue.shade100),
-            ),
-            child: const Row(
-              children: [
-                Icon(Icons.info_outline, color: Colors.blue),
-                SizedBox(width: 12),
-                Expanded(
-                  child: Text(
-                    'Note : Le Bot Telegram doit etre ajoute prealablement comme administrateur du canal ou membre du chat pour que les messages soient distribues.',
-                    style: TextStyle(fontSize: 12, color: Colors.blue),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
     );
   }
 

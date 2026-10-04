@@ -65,6 +65,12 @@ beforeEach(async () => {
     await fs.doc('batches/lot_u1').set({ ownerUid: 'user1', status: 'controle', items: [] });
     await fs.doc('print_events/evt_u1').set({ operatorUid: 'user1', batchId: 'lot_u1', kind: 'print' });
     await fs.doc('duplication_events/dup_imp').set({ operatorUid: 'imp1', copies: 3 });
+    await fs.doc('report_recipients/direction').set({
+      label: 'Direction', chatId: '-1001', kinds: ['audit'], active: true,
+    });
+    await fs.doc('report_dispatches/lot_u1_final').set({
+      ownerUid: 'user1', status: 'failed', kind: 'final',
+    });
     await fs.doc('activity_feed/existant').set({
       userId: 'user1',
       username: 'amina_diallo',
@@ -375,5 +381,58 @@ describe("lots et journaux d'impression", () => {
     await assertFails(db('user2').doc('print_events/evt_u1').get());
     await assertSucceeds(db('imp1').doc('duplication_events/dup_imp').get());
     await assertFails(db('user1').doc('duplication_events/dup_imp').get());
+  });
+});
+
+describe('rapports : destinataires et envois', () => {
+  const recipient = (extra = {}) => ({
+    label: 'Comptabilite',
+    chatId: '-100123',
+    kinds: ['audit', 'final'],
+    active: true,
+    ...extra,
+  });
+
+  test('seul un admin actif gere les destinataires', async () => {
+    await assertSucceeds(db('admin1').collection('report_recipients').get());
+    await assertSucceeds(db('admin1').collection('report_recipients').add(recipient()));
+    await assertSucceeds(db('admin1').doc('report_recipients/direction').update({ active: false }));
+    await assertSucceeds(db('admin1').doc('report_recipients/direction').delete());
+    for (const uid of ['user1', 'imp1', 'adminBloque']) {
+      await assertFails(db(uid).collection('report_recipients').get());
+      await assertFails(db(uid).collection('report_recipients').add(recipient()));
+    }
+  });
+
+  test('destinataire invalide ou token dans Firestore : refuse', async () => {
+    for (const extra of [
+      { chatId: 'pas un chat' },
+      { kinds: ['tout'] },
+      { kinds: [] },
+      { label: '' },
+      { token: '123456:ABC' },
+    ]) {
+      await assertFails(db('admin1').collection('report_recipients').add(recipient(extra)));
+    }
+  });
+
+  test('envois de rapports : lecture admin ou proprietaire du lot, aucune ecriture client', async () => {
+    await assertSucceeds(db('admin1').doc('report_dispatches/lot_u1_final').get());
+    await assertSucceeds(db('user1').doc('report_dispatches/lot_u1_final').get());
+    await assertFails(db('user2').doc('report_dispatches/lot_u1_final').get());
+    for (const uid of ['user1', 'admin1']) {
+      await assertFails(db(uid).doc('report_dispatches/lot_u1_final').update({ status: 'sent' }));
+      await assertFails(db(uid).doc('report_dispatches/lot_u1_final').delete());
+      await assertFails(db(uid).collection('report_dispatches').add({ ownerUid: uid, status: 'sent' }));
+    }
+  });
+
+  test('echec de rapport : publie par le serveur uniquement', async () => {
+    await assertFails(
+      db('admin1').collection('activity_feed').add({
+        userId: 'admin1', username: 'admin_un', action: 'Echec Rapport',
+        details: 'x', count: null, timestamp: FieldValue.serverTimestamp(),
+      }),
+    );
   });
 });

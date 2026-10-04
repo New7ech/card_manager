@@ -15,7 +15,6 @@ import '../core/services/pdf_service.dart';
 import '../core/services/print_history_service.dart';
 import '../core/services/role_policy.dart';
 import '../core/services/student_batch.dart';
-import '../core/services/telegram_service.dart';
 
 /// « Classer carte d'étudiant » : identification de chaque carte, lecture de
 /// l'historique central sur le serveur, décisions de réimpression, puis cycle
@@ -353,22 +352,20 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
           '${confirmed.reprints} reimpression(s).',
       count: confirmed.printed,
     );
-    // Notification provisoire, sans PDF ni nom d'étudiant (les rapports
-    // passent côté serveur à l'étape suivante).
-    TelegramService.instance.isConfigured().then((isConfig) {
-      if (isConfig) {
-        TelegramService.instance.sendMessage(
-          "Impression confirmee par '$username' :\n"
-          "- Lot : ${_batchId!}\n"
-          "- Cartes : ${confirmed.printed}\n"
-          "- Reimpressions : ${confirmed.reprints}",
-        );
-      }
-    });
     _showSnackBar(
       'Impression confirmee : ${confirmed.printed} carte(s), '
-      '${confirmed.reprints} reimpression(s).',
+      "${confirmed.reprints} reimpression(s). Rapport d'audit envoye aux "
+      'administrateurs.',
     );
+  }
+
+  /// Rapport final, en une opération, vers les destinataires autorisés.
+  Future<void> _sendFinalReport() async {
+    String? message;
+    await _runStep('Envoi du rapport...', () async {
+      message = await _batches.sendReport(_batchId!);
+    });
+    if (message != null) _showSnackBar(message!);
   }
 
   Future<void> _cancelBatch() async {
@@ -691,6 +688,12 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
         primary("Confirmer l'impression", Icons.verified, _confirmPrint),
       ],
       BatchStatus.impressionConfirmee || BatchStatus.annule => [
+        if (_batchId != null)
+          secondary(
+            'Envoyer le rapport',
+            Icons.outgoing_mail,
+            _sendFinalReport,
+          ),
         primary('Fermer', Icons.check, () => Navigator.of(context).pop()),
       ],
     };

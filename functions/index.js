@@ -2,12 +2,25 @@
 // Déploiement : firebase deploy --only functions (formule Blaze requise).
 
 const { onCall, HttpsError } = require('firebase-functions/v2/https');
+const {
+  onDocumentCreated,
+  onDocumentUpdated,
+} = require('firebase-functions/v2/firestore');
+const { onSchedule } = require('firebase-functions/v2/scheduler');
+const { defineSecret } = require('firebase-functions/params');
 const { initializeApp } = require('firebase-admin/app');
 const { getFirestore, FieldValue } = require('firebase-admin/firestore');
 
 const { validateRoleChange } = require('./roles');
 const { BatchError } = require('./batches');
 const batchOps = require('./batch_ops');
+const reports = require('./reports');
+const { purgeExpired } = require('./retention');
+
+// Token du bot : uniquement dans Secret Manager
+// (firebase functions:secrets:set TELEGRAM_BOT_TOKEN). Jamais dans le dépôt,
+// ni dans Firestore, ni sur les appareils.
+const telegramToken = defineSecret('TELEGRAM_BOT_TOKEN');
 
 initializeApp();
 
@@ -74,8 +87,8 @@ exports.setUserRole = onCall(async (request) => {
 
 // Enveloppe commune : authentification obligatoire, erreurs métier
 // converties en HttpsError (messages en français pour l'application).
-function batchCallable(operation) {
-  return onCall(async (request) => {
+function batchCallable(operation, options = {}) {
+  return onCall(options, async (request) => {
     const callerUid = request.auth?.uid;
     if (!callerUid) {
       throw new HttpsError('unauthenticated', 'Connexion requise.');
@@ -102,3 +115,59 @@ exports.confirmBatch = batchCallable(batchOps.confirmBatch);
 
 /** Carte de visite : trace d'une duplication. */
 exports.recordDuplication = batchCallable(batchOps.recordDuplication);
+
+/**
+ * Rapport final (bouton « Envoyer le rapport ») ou nouvelle tentative du
+ * rapport d'audit par un admin. Idempotent : voir reports.js.
+ */
+exports.sendReport = batchCallable(
+  (db, callerUid, data) =>
+    reports.requestReport(db, callerUid, data, { token: telegramToken.value() }),
+  { secrets: [telegramToken] },
+);
+
+/** Rapport d'audit automatique à la confirmation d'un lot. */
+exports.onBatchConfirmed = onDocumentUpdated(
+  { document: 'batches/{batchId}', secrets: [telegramToken] },
+  async (event) => {
+    const before = event.data.before.data();
+    const after = event.data.after.data();
+    if (before?.status === 'impression_confirmee' || after?.status !== 'impression_confirmee') {
+      return;
+    }
+    await reports.dispatchBatchReport({
+      db: getFirestore(),
+      batchId: event.params.batchId,
+      kind: 'audit',
+      token: telegramToken.value(),
+    });
+  },
+);
+
+/** Nouveau compte : prévient les admins qu'un rôle est à attribuer. */
+exports.onUserCreated = onDocumentCreated(
+  { document: 'users/{uid}', secrets: [telegramToken] },
+  async (event) => {
+    const user = event.data?.data() ?? {};
+    await reports.dispatchReport({
+      db: getFirestore(),
+      dispatchId: `signup_${event.params.uid}`,
+      kind: 'audit',
+      text:
+        `[Audit] Nouveau compte : ${user.username ?? event.params.uid}\n` +
+        'Aucun role attribue : a definir dans le panneau administrateur.',
+      ownerUid: event.params.uid,
+      ownerName: user.username,
+      token: telegramToken.value(),
+    });
+  },
+);
+
+/** Purge quotidienne : rétention de 4 mois (voir retention.js). */
+exports.purgeRetention = onSchedule(
+  { schedule: 'every day 03:00', timeZone: 'UTC' },
+  async () => {
+    const result = await purgeExpired(getFirestore());
+    console.log('Purge de retention', JSON.stringify(result));
+  },
+);
