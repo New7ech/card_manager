@@ -3,10 +3,12 @@
 import 'dart:io';
 
 import 'package:card_manager/core/services/auth_service.dart';
+import 'package:card_manager/core/services/batch_service.dart';
 import 'package:card_manager/core/services/database_service.dart';
 import 'package:card_manager/core/services/print_history_service.dart';
 import 'package:card_manager/screens/student_batch_screen.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:cloud_functions/cloud_functions.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -37,22 +39,30 @@ void main() {
     await tempDir.delete(recursive: true);
   });
 
-  ElevatedButton pdfButton(WidgetTester tester) =>
+  // Depuis l'étape 3, le PDF n'est généré qu'après « Valider le lot »
+  // (contrôle serveur) : c'est ce bouton qui est bloqué tant qu'une décision
+  // manque.
+  ElevatedButton submitButton(WidgetTester tester) =>
       tester.widget<ElevatedButton>(
         find.ancestor(
-          of: find.text('Generer le PDF'),
+          of: find.text('Valider le lot'),
           matching: find.byWidgetPredicate((w) => w is ElevatedButton),
         ),
       );
 
   Future<void> pumpScreen(
     WidgetTester tester,
-    PrintHistoryService history,
-  ) async {
+    PrintHistoryService history, {
+    BatchService? batches,
+  }) async {
     await tester.runAsync(() async {
       await tester.pumpWidget(
         MaterialApp(
-          home: StudentBatchScreen(files: files, historyService: history),
+          home: StudentBatchScreen(
+            files: files,
+            historyService: history,
+            batchService: batches,
+          ),
         ),
       );
       // Laisse le calcul des hash (E/S réelles) se terminer.
@@ -73,7 +83,7 @@ void main() {
     await tester.pump();
   }
 
-  testWidgets('carte deja imprimee : PDF bloque jusqu\'a la decision', (
+  testWidgets('carte deja imprimee : validation bloquee jusqu\'a la decision', (
     tester,
   ) async {
     final history = PrintHistoryService.withReader(
@@ -86,10 +96,10 @@ void main() {
           : null,
     );
     await pumpScreen(tester, history);
-    expect(pdfButton(tester).onPressed, isNull, reason: 'non identifiees');
+    expect(submitButton(tester).onPressed, isNull, reason: 'non identifiees');
 
     await enterMatricules(tester);
-    expect(pdfButton(tester).onPressed, isNull, reason: 'non verifiees');
+    expect(submitButton(tester).onPressed, isNull, reason: 'non verifiees');
 
     await tester.tap(find.text('Verifier'));
     await tester.pump();
@@ -98,14 +108,25 @@ void main() {
     expect(find.text('Inedite'), findsOneWidget);
     expect(find.textContaining('Deja imprimee 1 fois'), findsOneWidget);
     expect(find.textContaining('jean_martin'), findsOneWidget);
-    expect(pdfButton(tester).onPressed, isNull, reason: 'decision requise');
+    expect(submitButton(tester).onPressed, isNull, reason: 'decision requise');
 
-    await tester.tap(find.text('Retirer du lot').last);
+    // Bouton « Retirer du lot » de la 2e carte (déjà imprimée).
+    final secondCard = find.ancestor(
+      of: find.byKey(const ValueKey('identifiant_1')),
+      matching: find.byType(Card),
+    );
+    final removeButton = find.descendant(
+      of: secondCard,
+      matching: find.text('Retirer du lot'),
+    );
+    await tester.ensureVisible(removeButton);
     await tester.pump();
-    expect(pdfButton(tester).onPressed, isNotNull);
+    await tester.tap(removeButton);
+    await tester.pump();
+    expect(submitButton(tester).onPressed, isNotNull);
   });
 
-  testWidgets('hors ligne : verification refusee, PDF toujours bloque', (
+  testWidgets('hors ligne : verification refusee, validation bloquee', (
     tester,
   ) async {
     final history = PrintHistoryService.withReader(
@@ -123,6 +144,42 @@ void main() {
 
     expect(find.textContaining('Connexion requise'), findsOneWidget);
     expect(find.text('Inedite'), findsNothing);
-    expect(pdfButton(tester).onPressed, isNull);
+    expect(submitButton(tester).onPressed, isNull);
   });
+
+  testWidgets(
+    'validation : le lot passe en controle ; hors ligne il reste brouillon',
+    (tester) async {
+      final history = PrintHistoryService.withReader((_) async => null);
+      var online = false;
+      final batches = BatchService.withCaller((name, data) async {
+        if (!online) {
+          throw FirebaseFunctionsException(
+            code: 'unavailable',
+            message: 'offline',
+          );
+        }
+        return {'batchId': 'lot-fictif-1', 'status': 'controle'};
+      });
+      await pumpScreen(tester, history, batches: batches);
+      await enterMatricules(tester);
+      await tester.tap(find.text('Verifier'));
+      await tester.pump();
+      await tester.pump();
+
+      await tester.tap(find.text('Valider le lot'));
+      await tester.pump();
+      await tester.pump();
+      expect(find.textContaining('Connexion requise'), findsOneWidget);
+      expect(find.textContaining('Etat du lot : Brouillon'), findsOneWidget);
+
+      online = true;
+      await tester.tap(find.text('Valider le lot'));
+      await tester.pump();
+      await tester.pump();
+      expect(find.textContaining('Etat du lot : Controle'), findsOneWidget);
+      expect(find.textContaining('lot-fictif-1'), findsOneWidget);
+      expect(find.text('Preparer le PDF'), findsOneWidget);
+    },
+  );
 }

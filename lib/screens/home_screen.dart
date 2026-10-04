@@ -12,10 +12,12 @@ import '../core/services/file_service.dart';
 import '../core/services/hash_service.dart';
 import '../core/services/pdf_service.dart';
 import '../core/services/auth_service.dart';
+import '../core/services/batch_service.dart';
 import '../core/services/database_service.dart';
 import '../core/services/role_policy.dart';
 import '../core/services/telegram_service.dart';
 import 'admin_screen.dart';
+import 'my_batches_screen.dart';
 import 'role_guard.dart';
 import 'student_batch_screen.dart';
 
@@ -120,6 +122,18 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
         builder: (_) => RoleGuard(
           action: AppAction.classerCarteEtudiant,
           child: StudentBatchScreen(files: files),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _handleMyBatches() async {
+    if (!_ensureAllowed(AppAction.classerCarteEtudiant)) return;
+    await Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => const RoleGuard(
+          action: AppAction.classerCarteEtudiant,
+          child: MyBatchesScreen(),
         ),
       ),
     );
@@ -337,6 +351,21 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
 
     final files = await _pickImages(singleOnly: true);
     if (files == null) return;
+
+    // Traçage serveur AVANT génération : sans connexion, pas de PDF.
+    try {
+      _setLoading(true, 'Enregistrement de la duplication...');
+      await BatchService.instance.recordDuplication(count);
+    } on BatchException catch (e) {
+      _setLoading(false);
+      _showSnackBar(e.message);
+      return;
+    } on AccessDeniedException catch (e) {
+      _setLoading(false);
+      _showSnackBar(e.message);
+      return;
+    }
+
     try {
       _setLoading(true, 'Génération du PDF ($count copies)...');
       final duplicatedList = List.generate(count, (_) => files.first);
@@ -355,18 +384,13 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
       final currentUser = AuthService.instance.currentUser;
       final username = currentUser?.username ?? 'Inconnu';
 
-      // Log activity
+      // Journal local ; compteur et flux Firestore écrits par recordDuplication.
       final details = 'Generation de PDF avec $count copies d\'une carte.';
       await DatabaseService.instance.logActivity(
         username,
         'Duplication',
         details,
         count: count,
-      );
-      await AuthService.instance.syncActivityToFirestore(
-        'Duplication',
-        details,
-        count,
       );
 
       // Async send to Telegram
@@ -784,6 +808,15 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
           icon: Icons.grid_view_rounded,
           color: Colors.blue.shade600,
           onTap: _handleClasser,
+        ),
+      );
+      addCard(
+        _buildActionCard(
+          title: 'Mes lots en cours',
+          subtitle: "Confirmer l'impression d'un lot enregistre ou envoye.",
+          icon: Icons.pending_actions_rounded,
+          color: Colors.indigo.shade400,
+          onTap: _handleMyBatches,
         ),
       );
     }

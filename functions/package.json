@@ -7,7 +7,8 @@
     "node": "22"
   },
   "scripts": {
-    "test": "node --test test/*.test.js"
+    "test": "node --test test/roles.test.js test/batches.test.js",
+    "test:emulator": "node --test --test-concurrency=1 test/batch_ops.emulator.test.js"
   },
   "dependencies": {
     "firebase-admin": "^13.5.0",

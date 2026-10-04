@@ -41,7 +41,9 @@ service cloud.firestore {
     }
 
     // Compteur d'activité : inchangé, ou en hausse si le rôle autorise
-    // l'action correspondante. (Provisoire : déplacé côté serveur à l'étape 4.)
+    // l'action correspondante. Impressions, réimpressions et duplications
+    // sont comptées uniquement par les Cloud Functions ; seul l'OCR de
+    // maintenance (admin) reste compté par le client.
     function counterOk(name, allowed) {
       let before = resource.data.get('stats', {}).get(name, 0);
       let after = request.resource.data.get('stats', {}).get(name, 0);
@@ -50,10 +52,13 @@ service cloud.firestore {
 
     function ownerStatsOk() {
       let stats = request.resource.data.get('stats', {});
-      return stats.keys().hasOnly(['classement', 'duplication', 'ocr', 'lastActivityAt'])
+      return stats.keys().hasOnly(['classement', 'duplication', 'ocr', 'lastActivityAt',
+                                   'impressionsConfirmees', 'reimpressions'])
         && stats.get('lastActivityAt', request.time) == request.time
-        && counterOk('classement', canClasserEtudiant())
-        && counterOk('duplication', canClasserVisite())
+        && counterOk('classement', false)
+        && counterOk('duplication', false)
+        && counterOk('impressionsConfirmees', false)
+        && counterOk('reimpressions', false)
         && counterOk('ocr', canMaintenance());
     }
 
@@ -73,6 +78,8 @@ service cloud.firestore {
       return stats.get('classement', 0) == 0
         && stats.get('duplication', 0) == 0
         && stats.get('ocr', 0) == 0
+        && stats.get('impressionsConfirmees', 0) == 0
+        && stats.get('reimpressions', 0) == 0
         && stats.get('lastActivityAt', null)
              == resource.data.get('stats', {}).get('lastActivityAt', null);
     }
@@ -108,12 +115,37 @@ service cloud.firestore {
       allow create, update, delete: if false;
     }
 
+    // ── batches, print_events, duplication_events ────────────────────────
+    // Écrits exclusivement par les Cloud Functions (transitions validées,
+    // confirmation atomique). Journaux en ajout seul : personne, pas même un
+    // admin, ne peut modifier ou supprimer un événement depuis un client.
+
+    function ownsBatch() {
+      return canClasserEtudiant() && resource.data.ownerUid == request.auth.uid;
+    }
+
+    match /batches/{batchId} {
+      allow get, list: if isAdmin() || ownsBatch();
+      allow create, update, delete: if false;
+    }
+
+    match /print_events/{eventId} {
+      allow get, list: if isAdmin()
+        || (isActive() && resource.data.operatorUid == request.auth.uid);
+      allow create, update, delete: if false;
+    }
+
+    match /duplication_events/{eventId} {
+      allow get, list: if isAdmin()
+        || (isActive() && resource.data.operatorUid == request.auth.uid);
+      allow create, update, delete: if false;
+    }
+
     // ── activity_feed ────────────────────────────────────────────────────
+    // 'Impression', 'Duplication' et 'Modif Role' : écrits par le serveur.
 
     function feedActionOk(action, count) {
-      return (action == 'Classement' && canClasserEtudiant() && count is int && count > 0)
-        || (action == 'Duplication' && canClasserVisite() && count is int && count > 0)
-        || (action == 'OCR' && canMaintenance() && count is int && count >= 0)
+      return (action == 'OCR' && canMaintenance() && count is int && count >= 0)
         || (action in ['Blocage', 'Deblocage', 'Suppression', 'Reinitialisation Stats']
             && isAdmin() && count == null);
     }

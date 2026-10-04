@@ -62,6 +62,9 @@ beforeEach(async () => {
       lastPrintedAt: Timestamp.now(),
       lastPrintedByName: 'amina_diallo',
     });
+    await fs.doc('batches/lot_u1').set({ ownerUid: 'user1', status: 'controle', items: [] });
+    await fs.doc('print_events/evt_u1').set({ operatorUid: 'user1', batchId: 'lot_u1', kind: 'print' });
+    await fs.doc('duplication_events/dup_imp').set({ operatorUid: 'imp1', copies: 3 });
     await fs.doc('activity_feed/existant').set({
       userId: 'user1',
       username: 'amina_diallo',
@@ -180,27 +183,31 @@ describe('users : compteurs', () => {
     'stats.lastActivityAt': FieldValue.serverTimestamp(),
   });
 
-  test('chaque role n\'incremente que le compteur de son action', async () => {
-    await assertSucceeds(db('user1').doc('users/user1').update(bump('classement', 3)));
-    await assertFails(db('user1').doc('users/user1').update(bump('duplication')));
-    await assertFails(db('user1').doc('users/user1').update(bump('ocr')));
+  // Depuis l'étape 3, impressions et duplications sont comptées par les
+  // Cloud Functions : plus aucun rôle n'incrémente ces compteurs lui-même.
+  test("compteurs d'impression et de duplication : serveur uniquement", async () => {
+    for (const field of ['classement', 'duplication', 'impressionsConfirmees', 'reimpressions']) {
+      for (const uid of ['user1', 'imp1', 'admin1']) {
+        await assertFails(db(uid).doc(`users/${uid}`).update(bump(field)));
+      }
+    }
+  });
 
-    await assertSucceeds(db('imp1').doc('users/imp1').update(bump('duplication', 10)));
-    await assertFails(db('imp1').doc('users/imp1').update(bump('classement')));
-
+  test('OCR de maintenance : compte par un admin uniquement', async () => {
     await assertSucceeds(db('admin1').doc('users/admin1').update(bump('ocr')));
+    await assertFails(db('user1').doc('users/user1').update(bump('ocr')));
   });
 
   test('sans role ou role inconnu : aucun compteur', async () => {
-    await assertFails(db('sansRole').doc('users/sansRole').update(bump('classement')));
-    await assertFails(db('roleInconnu').doc('users/roleInconnu').update(bump('classement')));
+    await assertFails(db('sansRole').doc('users/sansRole').update(bump('ocr')));
+    await assertFails(db('roleInconnu').doc('users/roleInconnu').update(bump('ocr')));
   });
 
   test('un compteur ne peut pas baisser ni etre falsifie en date', async () => {
-    await assertFails(db('user1').doc('users/user1').update(bump('classement', -2)));
+    await assertFails(db('admin1').doc('users/admin1').update(bump('ocr', -2)));
     await assertFails(
-      db('user1').doc('users/user1').update({
-        'stats.classement': FieldValue.increment(1),
+      db('admin1').doc('users/admin1').update({
+        'stats.ocr': FieldValue.increment(1),
         'stats.lastActivityAt': Timestamp.fromDate(new Date('2020-01-01')),
       }),
     );
@@ -220,9 +227,14 @@ describe('users : compteurs', () => {
         'stats.classement': 0,
         'stats.duplication': 0,
         'stats.ocr': 0,
+        'stats.impressionsConfirmees': 0,
+        'stats.reimpressions': 0,
       }),
     );
     await assertFails(db('admin1').doc('users/user2').update({ 'stats.classement': 500 }));
+    await assertFails(
+      db('admin1').doc('users/user2').update({ 'stats.impressionsConfirmees': 500 }),
+    );
   });
 });
 
@@ -237,15 +249,21 @@ describe('activity_feed', () => {
     ...extra,
   });
 
-  test('chaque role ne publie que ses propres actions', async () => {
-    await assertSucceeds(db('user1').collection('activity_feed').add(entry('user1', 'Classement', 4)));
-    await assertFails(db('user1').collection('activity_feed').add(entry('user1', 'Duplication', 4)));
-    await assertFails(db('user1').collection('activity_feed').add(entry('user1', 'OCR', 4)));
+  test('Impression, Duplication et Classement : publies par le serveur uniquement', async () => {
+    for (const [uid, action] of [
+      ['user1', 'Classement'],
+      ['user1', 'Impression'],
+      ['imp1', 'Duplication'],
+      ['admin1', 'Impression'],
+    ]) {
+      await assertFails(db(uid).collection('activity_feed').add(entry(uid, action, 4)));
+    }
+  });
 
-    await assertSucceeds(db('imp1').collection('activity_feed').add(entry('imp1', 'Duplication', 10)));
-    await assertFails(db('imp1').collection('activity_feed').add(entry('imp1', 'Classement', 1)));
-
+  test('actions admin et OCR de maintenance : admin uniquement', async () => {
     await assertSucceeds(db('admin1').collection('activity_feed').add(entry('admin1', 'Blocage', null)));
+    await assertSucceeds(db('admin1').collection('activity_feed').add(entry('admin1', 'OCR', 3)));
+    await assertFails(db('user1').collection('activity_feed').add(entry('user1', 'OCR', 3)));
   });
 
   test('actions admin interdites aux autres roles ; Modif Role reservee au serveur', async () => {
@@ -254,24 +272,24 @@ describe('activity_feed', () => {
   });
 
   test('sans role, bloque, ou au nom d\'un autre : refuse', async () => {
-    await assertFails(db('sansRole').collection('activity_feed').add(entry('sansRole', 'Classement', 1)));
+    await assertFails(db('sansRole').collection('activity_feed').add(entry('sansRole', 'OCR', 1)));
     await assertFails(db('adminBloque').collection('activity_feed').add(entry('adminBloque', 'Blocage', null)));
     await assertFails(
-      db('user1').collection('activity_feed').add(entry('user1', 'Classement', 1, { userId: 'user2' })),
+      db('admin1').collection('activity_feed').add(entry('admin1', 'Blocage', null, { userId: 'admin2' })),
     );
     await assertFails(
-      db('user1').collection('activity_feed').add(entry('user1', 'Classement', 1, { username: 'jean_martin' })),
+      db('admin1').collection('activity_feed').add(entry('admin1', 'Blocage', null, { username: 'admin_deux' })),
     );
   });
 
   test('horodatage client ou champ supplementaire refuses', async () => {
     await assertFails(
-      db('user1').collection('activity_feed').add(
-        entry('user1', 'Classement', 1, { timestamp: Timestamp.fromDate(new Date('2020-01-01')) }),
+      db('admin1').collection('activity_feed').add(
+        entry('admin1', 'Blocage', null, { timestamp: Timestamp.fromDate(new Date('2020-01-01')) }),
       ),
     );
     await assertFails(
-      db('user1').collection('activity_feed').add(entry('user1', 'Classement', 1, { valide: true })),
+      db('admin1').collection('activity_feed').add(entry('admin1', 'Blocage', null, { valide: true })),
     );
   });
 
@@ -314,5 +332,48 @@ describe('cards : historique central', () => {
       await assertFails(db(uid).doc('cards/matricule_ETU-0001').update({ printCount: 0 }));
       await assertFails(db(uid).doc('cards/matricule_ETU-0001').delete());
     }
+  });
+});
+
+describe("lots et journaux d'impression", () => {
+  test('le proprietaire et les admins lisent un lot, pas les autres', async () => {
+    await assertSucceeds(db('user1').doc('batches/lot_u1').get());
+    await assertSucceeds(db('admin1').doc('batches/lot_u1').get());
+    for (const uid of ['user2', 'imp1', 'sansRole', 'adminBloque']) {
+      await assertFails(db(uid).doc('batches/lot_u1').get());
+    }
+  });
+
+  test('un user ne liste que ses propres lots', async () => {
+    await assertSucceeds(
+      db('user1').collection('batches').where('ownerUid', '==', 'user1').get(),
+    );
+    await assertFails(db('user1').collection('batches').get());
+  });
+
+  test('aucune ecriture client sur les lots (transitions via le serveur)', async () => {
+    for (const uid of ['user1', 'admin1']) {
+      await assertFails(db(uid).doc('batches/lot_u1').update({ status: 'impression_confirmee' }));
+      await assertFails(db(uid).collection('batches').add({ ownerUid: uid, status: 'controle' }));
+      await assertFails(db(uid).doc('batches/lot_u1').delete());
+    }
+  });
+
+  test("journal d'impression : ni creation, ni modification, ni suppression client", async () => {
+    for (const uid of ['user1', 'admin1']) {
+      await assertFails(db(uid).collection('print_events').add({ operatorUid: uid, kind: 'print' }));
+      await assertFails(db(uid).doc('print_events/evt_u1').update({ reason: 'modifie' }));
+      await assertFails(db(uid).doc('print_events/evt_u1').delete());
+      await assertFails(db(uid).doc('duplication_events/dup_imp').update({ copies: 1 }));
+      await assertFails(db(uid).doc('duplication_events/dup_imp').delete());
+    }
+  });
+
+  test('lecture du journal : operateur concerne et admins', async () => {
+    await assertSucceeds(db('user1').doc('print_events/evt_u1').get());
+    await assertSucceeds(db('admin1').doc('print_events/evt_u1').get());
+    await assertFails(db('user2').doc('print_events/evt_u1').get());
+    await assertSucceeds(db('imp1').doc('duplication_events/dup_imp').get());
+    await assertFails(db('user1').doc('duplication_events/dup_imp').get());
   });
 });

@@ -20,7 +20,8 @@ Outil interne utilisé par des employés pour :
 - Scanner/importer des photos de cartes d'étudiant, identifier chaque carte (matricule), vérifier
   l'historique central des impressions, décider explicitement des réimpressions, générer un PDF
   planche A4 (action **Classement**, « Classer carte d'étudiant »).
-- Dupliquer une carte unique en N copies pour impression (action **Duplication**).
+- Dupliquer une carte unique en N copies pour impression (action **Duplication**, « Classer carte de
+  visite », rôle `imprimerie` ou `admin`), chaque duplication étant tracée côté serveur.
 - Scanner un PDF multi-pages via OCR natif Android pour en extraire les cartes/noms
   (action **OCR**).
 - Recevoir automatiquement un rapport (PDF et/ou message) sur Telegram après chaque action.
@@ -32,7 +33,8 @@ Outil interne utilisé par des employés pour :
 | State management | **Aucun package dédié.** `StatefulWidget` + `setState()` partout. Ne pas introduire Riverpod, Provider, Bloc ou GetX sans demande explicite — ce serait un changement d'architecture majeur non sollicité. |
 | Persistance | Journal d'activité détaillé **100% local** dans `app_db.json` (chemin via `path_provider` → `getApplicationSupportDirectory()`), lu/écrit par `DatabaseService` (singleton `.instance`). Les profils utilisateurs et les statistiques multi-utilisateurs du tableau de bord sont dans Firestore (`users/{uid}`, `users/{uid}.stats`, `activity_feed`). Pas de Hive, pas de SQLite. |
 | Authentification | Firebase Auth via `AuthService` (singleton `.instance`) : Email/Password avec email synthétique déterministe `${username.trim().toLowerCase()}@cardmanager.internal`, et connexion Google via `google_sign_in`. La session est restaurée par Firebase Auth (`currentUser` / `authStateChanges()`), sans expiration 24h maison. |
-| Cloud / backend | Firebase est utilisé pour Auth + Firestore des comptes/rôles/statuts et des agrégats d'activité du tableau de bord (`users/{uid}.stats`, `activity_feed`). Cloud Functions (`functions/`, Node 22, appelées via le package `cloud_functions`) pour les écritures que le client ne doit pas faire lui-même : `setUserRole`. Pas d'API REST propre à l'app. Autre communication externe : Telegram Bot API (`TelegramService`, via le package `http`) pour les notifications. |
+| Cloud / backend | Firebase est utilisé pour Auth + Firestore des comptes/rôles/statuts et des agrégats d'activité du tableau de bord (`users/{uid}.stats`, `activity_feed`). Cloud Functions (`functions/`, Node 22, appelées via le package `cloud_functions`) pour les écritures que le client ne doit pas faire lui-même : `setUserRole`, `submitBatch`,
+`transitionBatch`, `confirmBatch`, `recordDuplication`. Pas d'API REST propre à l'app. Autre communication externe : Telegram Bot API (`TelegramService`, via le package `http`) pour les notifications. |
 | OCR | Pont natif Android via `MethodChannel('com.cardmanager.card_manager/ocr')` (traitement Kotlin + Tesseract côté natif, hors du code Dart). |
 | PDF | Packages `pdf` (génération) + `pdfx` (rendu/preview). |
 | Sélection de fichiers | `image_picker`, `file_picker`. |
@@ -49,6 +51,8 @@ lib/
 │   ├── card_identifier.dart     # CardIdentifier — matricule/QR/code-barres normalisé, clé cards/{key}
 │   ├── print_history_service.dart # PrintHistoryService — lecture de cards/{key} SUR LE SERVEUR uniquement
 │   ├── student_batch.dart       # StudentBatchDraft — brouillon de lot, décisions, blocages (Dart pur)
+│   ├── batch_state.dart         # BatchStatus / BatchStateMachine — miroir de functions/batch_state.js
+│   ├── batch_service.dart       # BatchService.instance — transitions de lot via Cloud Functions
 │   ├── database_service.dart    # DatabaseService.instance — logs/stats JSON locaux, ActivityLog
 │   ├── telegram_service.dart    # TelegramService.instance — notifications Bot API
 │   ├── hash_service.dart        # Déduplication d'images par hash
@@ -58,11 +62,13 @@ lib/
 │   ├── login_screen.dart / register_screen.dart
 │   ├── home_screen.dart         # Contient MainMenuScreen (menu filtré par rôle + zone Maintenance admin)
 │   ├── role_guard.dart          # RoleGuard — garde de route, réévaluée en temps réel
-│   ├── student_batch_screen.dart # « Classer carte d'étudiant » : identification, historique, décisions, PDF
+│   ├── student_batch_screen.dart # « Classer carte d'étudiant » : identification, historique, décisions, cycle du lot
+│   ├── my_batches_screen.dart   # « Mes lots en cours » : confirmer / annuler un lot non terminé
 │   └── admin_screen.dart        # Panneau d'administration (TabBarView)
 └── main.dart           # Point d'entrée : init Firebase, init DatabaseService, routage via Firebase Auth,
                         # surveillance temps réel de users/{uid} (statut + rôle)
-functions/              # Cloud Functions (Node) : index.js (setUserRole), roles.js (politique serveur), test/
+functions/              # Cloud Functions (Node) : index.js (déclarations onCall), roles.js, batch_state.js,
+                        # batches.js (règles métier pures), batch_ops.js (transactions Firestore), test/
 firestore_tests/        # Tests des règles Firestore sur l'émulateur (dev uniquement)
 firestore.rules         # Règles Firestore (source de vérité côté serveur)
 ```
@@ -147,14 +153,44 @@ explicite.
 - La déduplication MD5 (`HashService`) n'écarte que les doublons exacts d'un même lot ; ce n'est pas
   une protection contre les réimpressions.
 
+## 🔁 Cycle de vie d'un lot (`batches/{batchId}`)
+
+Toutes les transitions passent par les Cloud Functions (`BatchService` côté client) ; les règles
+interdisent toute écriture client sur `batches`, `print_events`, `duplication_events`.
+
+| De | Vers | Qui | Fonction |
+|---|---|---|---|
+| brouillon (local ou serveur) | contrôlé | propriétaire (`user`/`admin`) | `submitBatch` : relit `cards` **sur le serveur** ; refuse une carte déjà imprimée sans décision ou un motif vide |
+| contrôlé | brouillon | propriétaire | `transitionBatch` |
+| contrôlé | PDF préparé | propriétaire | `transitionBatch` + `pdfSha256` (le PDF n'est jamais stocké) |
+| PDF préparé | enregistré localement / envoyé à l'imprimerie | propriétaire | `transitionBatch` |
+| enregistré / envoyé | **impression confirmée** | propriétaire ou admin | `confirmBatch` (transaction) |
+| tout état non terminal | annulé | propriétaire ou admin | `transitionBatch` |
+
+- Une carte n'est marquée imprimée (`cards/{key}.printCount + 1`) **qu'à la confirmation**, jamais à la
+  génération du PDF. `confirmBatch` relit chaque carte dans la transaction : si une carte a été
+  imprimée entre-temps par un autre lot, rien n'est écrit et le lot revient en `brouillon`
+  (`lastConflict`), à revérifier.
+- Chaque impression confirmée crée `print_events/{batchId}_{cardKey}` (`kind` print/reprint,
+  `reason`, `printIndex`, `operatorUid`/`operatorName`, `confirmedByUid`, `createdAt` serveur) :
+  journal en ajout seul, non modifiable par aucun client.
+- Le PDF porte dans l'espace entre les colonnes la mention « Lot <id> · date · opérateur · page ».
+- Hors ligne, chaque étape échoue avec « Connexion requise » et le lot reste dans son dernier état
+  serveur. Un lot enregistré/envoyé peut être confirmé plus tard depuis « Mes lots en cours ».
+- Les décisions `pending_approval` sont refusées tant qu'aucun circuit d'approbation n'est activé.
+- « Classer carte de visite » appelle `recordDuplication` **avant** de générer le PDF
+  (`duplication_events`, `stats.duplication`, `activity_feed` écrits par le serveur).
+
 ## 📊 Journal d'activité (`ActivityLog`)
 
 Chaque action métier mesurable appelle `DatabaseService.instance.logActivity(username, action, details, count: n)`.
 Le champ `count` (`final int?`, nullable) porte la métrique numérique de l'action (ex. nombre de cartes)
 pour alimenter `DatabaseService.stats` (`ActivityStats`) sans parser le texte libre de `details`.
-Pour les actions `'Classement'`, `'Duplication'` et `'OCR'`, `AuthService.syncActivityToFirestore`
-synchronise aussi le compteur et le detail dans Firestore sur `users/{uid}.stats` et ajoute une
-entrée top-level dans `activity_feed`.
+Côté Firestore, les compteurs `users/{uid}.stats` et `activity_feed` des actions métier sont écrits
+**par les Cloud Functions** : `confirmBatch` (`stats.impressionsConfirmees`, `stats.reimpressions`,
+action `'Impression'`), `recordDuplication` (`stats.duplication`, action `'Duplication'`). Seul
+l'OCR de maintenance (admin) passe encore par `AuthService.syncActivityToFirestore('OCR', …)`.
+Le journal local enregistre `'Classement'` (count = cartes confirmées) à la confirmation d'un lot.
 Les actions d'administration (`'Blocage'`, `'Deblocage'`, `'Suppression'`,
 `'Reinitialisation Stats'`) sont publiees dans `activity_feed` via
 `AuthService.logAdminActionToFirestore(action, details)` avec `count == null` ; `'Modif Role'` est
@@ -163,17 +199,18 @@ Le journal détaillé reste une fenêtre glissante locale par appareil, limitée
 Les totaux multi-utilisateurs du tableau de bord admin viennent désormais de Firestore
 (`users/{uid}.stats` pour les KPI/top classeurs, `activity_feed` pour l'activité récente), pas de
 `ActivityStats`.
-Il n'existe pas de collection Firestore dédiée aux cartes classées : une action **Classement**
-produit un PDF local, incrémente `users/{uid}.stats.classement` et publie un événement
-`activity_feed`.
+`stats.classement` est un ancien compteur (PDF générés avant le contrôle des réimpressions) : il
+n'augmente plus et reste affiché comme « ancien compteur » ; le tableau de bord se fonde sur
+`stats.impressionsConfirmees`.
 Les entrées créées avant l'ajout de `count` ont `count == null` et sont exclues des totaux agrégés.
-Un admin peut remettre a zero les champs `stats.classement`, `stats.duplication` et `stats.ocr`
-d'un utilisateur depuis le panneau utilisateurs ; cette remise a zero ne supprime jamais
+Un admin peut remettre a zero les champs `stats.classement`, `stats.duplication`, `stats.ocr`,
+`stats.impressionsConfirmees` et `stats.reimpressions` d'un utilisateur depuis le panneau utilisateurs ; cette remise a zero ne supprime jamais
 l'historique `activity_feed`.
 
 Actions connues : `'Connexion'`, `'Deconnexion'`, `'Echec Connexion'`, `'Blocage'`, `'Deblocage'`, `'Inscription'`,
-`'Modif Role'`, `'Suppression'`, `'Reinitialisation Stats'`, `'Classement'` (cartes classées),
-`'Duplication'` (copies générées), `'OCR'` (cartes scannées).
+`'Modif Role'`, `'Suppression'`, `'Reinitialisation Stats'`, `'Classement'` (journal local : cartes
+d'un lot confirmé), `'Impression'` (Firestore : lot confirmé), `'Duplication'` (copies générées),
+`'OCR'` (cartes scannées).
 
 ## 🧭 Panneau admin (`AdminScreen`, `lib/screens/admin_screen.dart`)
 

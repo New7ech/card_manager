@@ -103,6 +103,24 @@ class StudentBatchDraft {
     checkedAt = now;
   }
 
+  /// Le serveur a signalé un historique modifié pour ces identifiants :
+  /// leurs cartes redeviennent « non vérifiées » (décision à refaire).
+  void invalidateHistory(Iterable<String> identifierValues) {
+    final values = identifierValues.toSet();
+    for (final card in cards) {
+      if (card.identifier == null || !values.contains(card.identifier!.value)) {
+        continue;
+      }
+      card.historyStatus = HistoryStatus.nonVerifie;
+      card.history = null;
+      if (card.decision != CardDecision.retirer) {
+        card.decision = CardDecision.aucune;
+        card.reason = '';
+      }
+    }
+    checkedAt = null;
+  }
+
   /// Enregistre une décision. Retourne un message d'erreur ou `null`.
   String? decide(int index, CardDecision decision, {String reason = ''}) {
     final card = cards[index];

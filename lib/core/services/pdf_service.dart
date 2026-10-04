@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
@@ -32,12 +33,16 @@ class PdfService {
   /// Génère un PDF en grille A4.
   /// Images : intégrées directement.
   /// PDFs   : première page rendue en image via pdfx (fallback placeholder).
+  /// [marginLabel] : mention de traçabilité (lot, date, opérateur) imprimée
+  /// verticalement dans l'espace entre les deux colonnes, hors des cartes.
   static Future<File> generateCardGridPdf(
     List<File> files,
-    String outputFilePath,
-  ) async {
+    String outputFilePath, {
+    String? marginLabel,
+  }) async {
     final pdf = pw.Document();
     final maxPerPage = _columns * _rows;
+    final pageCount = (files.length / maxPerPage).ceil();
 
     for (int start = 0; start < files.length; start += maxPerPage) {
       final pageFiles = files.sublist(
@@ -47,7 +52,10 @@ class PdfService {
 
       final widgets = await Future.wait(pageFiles.map((f) => _fileToWidget(f)));
 
-      pdf.addPage(_buildPage(widgets));
+      final label = marginLabel == null
+          ? null
+          : '$marginLabel · page ${start ~/ maxPerPage + 1}/$pageCount';
+      pdf.addPage(_buildPage(widgets, label));
     }
 
     final out = File(outputFilePath);
@@ -131,27 +139,51 @@ class PdfService {
     );
   }
 
-  static pw.Page _buildPage(List<pw.Widget> widgets) {
+  static pw.Page _buildPage(List<pw.Widget> widgets, String? label) {
+    final gridHeightMm = (_rows * _cardHeightMm) + ((_rows - 1) * _spaceYMm);
     return pw.Page(
       pageFormat: PdfPageFormat.a4,
       margin: const pw.EdgeInsets.all(0),
       build: (_) => pw.Stack(
-        children: List.generate(widgets.length, (index) {
-          final col = index % _columns;
-          final row = index ~/ _columns;
-          final x = _marginXMm + col * (_cardWidthMm + _spaceXMm);
-          final y = _marginYMm + row * (_cardHeightMm + _spaceYMm);
-
-          return pw.Positioned(
-            left: x * _ptPerMm,
-            top: y * _ptPerMm,
-            child: pw.SizedBox(
-              width: _cardWidthMm * _ptPerMm,
-              height: _cardHeightMm * _ptPerMm,
-              child: widgets[index],
+        children: [
+          if (label != null)
+            pw.Positioned(
+              left: (_marginXMm + _cardWidthMm) * _ptPerMm,
+              top: _marginYMm * _ptPerMm,
+              child: pw.SizedBox(
+                width: _spaceXMm * _ptPerMm,
+                height: gridHeightMm * _ptPerMm,
+                child: pw.Center(
+                  child: pw.Transform.rotateBox(
+                    angle: math.pi / 2,
+                    child: pw.Text(
+                      label,
+                      style: const pw.TextStyle(
+                        fontSize: 6,
+                        color: PdfColors.grey600,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
             ),
-          );
-        }),
+          ...List.generate(widgets.length, (index) {
+            final col = index % _columns;
+            final row = index ~/ _columns;
+            final x = _marginXMm + col * (_cardWidthMm + _spaceXMm);
+            final y = _marginYMm + row * (_cardHeightMm + _spaceYMm);
+
+            return pw.Positioned(
+              left: x * _ptPerMm,
+              top: y * _ptPerMm,
+              child: pw.SizedBox(
+                width: _cardWidthMm * _ptPerMm,
+                height: _cardHeightMm * _ptPerMm,
+                child: widgets[index],
+              ),
+            );
+          }),
+        ],
       ),
     );
   }

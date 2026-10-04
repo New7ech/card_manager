@@ -1,10 +1,13 @@
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 
 import '../core/services/auth_service.dart';
+import '../core/services/batch_service.dart';
+import '../core/services/batch_state.dart';
 import '../core/services/database_service.dart';
 import '../core/services/file_service.dart';
 import '../core/services/hash_service.dart';
@@ -15,17 +18,23 @@ import '../core/services/student_batch.dart';
 import '../core/services/telegram_service.dart';
 
 /// « Classer carte d'étudiant » : identification de chaque carte, lecture de
-/// l'historique central sur le serveur, décisions de réimpression, puis PDF.
+/// l'historique central sur le serveur, décisions de réimpression, puis cycle
+/// de vie du lot (contrôlé -> PDF préparé -> enregistré / envoyé ->
+/// impression confirmée), chaque étape étant validée par le serveur.
 class StudentBatchScreen extends StatefulWidget {
   final List<File> files;
 
   /// Injectable pour les tests ; par défaut, lecture Firestore côté serveur.
   final PrintHistoryService? historyService;
 
+  /// Injectable pour les tests ; par défaut, Cloud Functions.
+  final BatchService? batchService;
+
   const StudentBatchScreen({
     super.key,
     required this.files,
     this.historyService,
+    this.batchService,
   });
 
   @override
@@ -37,8 +46,17 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
   bool _isBusy = true;
   String _busyMessage = 'Analyse des doublons exacts...';
 
+  // État du lot tel que confirmé par le serveur (brouillon = local).
+  String? _batchId;
+  BatchStatus _status = BatchStatus.brouillon;
+  File? _pdfFile;
+
   PrintHistoryService get _history =>
       widget.historyService ?? PrintHistoryService.instance;
+
+  BatchService get _batches => widget.batchService ?? BatchService.instance;
+
+  bool get _isEditable => _status == BatchStatus.brouillon;
 
   @override
   void initState() {
@@ -78,12 +96,15 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
 
   void _showSnackBar(String message, {bool isError = false}) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(message),
-        backgroundColor: isError ? Colors.red.shade800 : null,
-      ),
-    );
+    // Le dernier message remplace le précédent (pas de file d'attente).
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(message),
+          backgroundColor: isError ? Colors.red.shade800 : null,
+        ),
+      );
   }
 
   bool _ensureAllowed() {
@@ -172,87 +193,225 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
     setState(() {});
   }
 
-  // ── Génération du PDF ───────────────────────────────────────────────────
+  // ── Cycle de vie du lot ─────────────────────────────────────────────────
 
-  Future<void> _generatePdf() async {
+  /// Exécute une étape serveur ; en cas d'échec (hors ligne, refus), le lot
+  /// reste dans son dernier état confirmé par le serveur.
+  Future<bool> _runStep(String message, Future<void> Function() step) async {
+    _setBusy(true, message);
+    try {
+      await step();
+      return true;
+    } on BatchException catch (e) {
+      if (e.conflicts.isNotEmpty) {
+        setState(() => _draft!.invalidateHistory(e.conflicts));
+      }
+      _showSnackBar(e.message, isError: true);
+      return false;
+    } on AccessDeniedException catch (e) {
+      _showSnackBar(e.message, isError: true);
+      return false;
+    } finally {
+      _setBusy(false);
+    }
+  }
+
+  Future<void> _submit() async {
     final draft = _draft!;
-    if (!_ensureAllowed()) return;
-    if (!draft.canProceed) {
-      _showSnackBar(draft.blockingIssues().first, isError: true);
+    await _runStep('Validation du lot par le serveur...', () async {
+      final batchId = await _batches.submit(draft, batchId: _batchId);
+      setState(() {
+        _batchId = batchId;
+        _status = BatchStatus.controle;
+      });
+    });
+  }
+
+  Future<void> _backToDraft() async {
+    await _runStep('Retour en brouillon...', () async {
+      await _batches.transition(_batchId!, _status, BatchStatus.brouillon);
+      setState(() => _status = BatchStatus.brouillon);
+    });
+  }
+
+  String _marginLabel() {
+    final now = DateTime.now();
+    final date =
+        '${now.day.toString().padLeft(2, '0')}/'
+        '${now.month.toString().padLeft(2, '0')}/${now.year}';
+    final operator = AuthService.instance.currentUser?.username ?? 'inconnu';
+    return 'Lot ${_batchId!} · $date · $operator';
+  }
+
+  Future<void> _preparePdf() async {
+    final draft = _draft!;
+    await _runStep('Generation du PDF...', () async {
+      final files = draft.cardsToPrint.map((c) => File(c.sourcePath)).toList();
+      final dir = await getApplicationDocumentsDirectory();
+      final pdfFile = await PdfService.generateCardGridPdf(
+        files,
+        '${dir.path}/lot_${_batchId}_${DateTime.now().millisecondsSinceEpoch}.pdf',
+        marginLabel: _marginLabel(),
+      );
+      final digest = sha256.convert(await pdfFile.readAsBytes()).toString();
+      await _batches.transition(
+        _batchId!,
+        _status,
+        BatchStatus.pdfPrepare,
+        pdfSha256: digest,
+      );
+      setState(() {
+        _pdfFile = pdfFile;
+        _status = BatchStatus.pdfPrepare;
+      });
+    });
+  }
+
+  Future<void> _saveLocally() async {
+    await _runStep('Enregistrement...', () async {
+      await _batches.transition(
+        _batchId!,
+        _status,
+        BatchStatus.enregistreLocal,
+      );
+      setState(() => _status = BatchStatus.enregistreLocal);
+    });
+    if (_status == BatchStatus.enregistreLocal) {
+      _showSnackBar('PDF enregistre : ${_pdfFile?.path ?? ''}');
+    }
+  }
+
+  Future<void> _sendToPrinter() async {
+    final pdf = _pdfFile;
+    if (pdf == null) return;
+    final result = await SharePlus.instance.share(
+      ShareParams(files: [XFile(pdf.path)], text: 'Lot ${_batchId!}'),
+    );
+    if (result.status == ShareResultStatus.dismissed) return;
+    await _runStep("Envoi a l'imprimerie...", () async {
+      await _batches.transition(
+        _batchId!,
+        _status,
+        BatchStatus.envoyeImprimerie,
+      );
+      setState(() => _status = BatchStatus.envoyeImprimerie);
+    });
+  }
+
+  Future<void> _confirmPrint() async {
+    final draft = _draft!;
+    final count = draft.cardsToPrint.length;
+    final sure = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text("Confirmer l'impression"),
+        content: Text(
+          'Confirmez-vous que les $count carte(s) de ce lot ont bien ete '
+          'imprimees ? Elles seront marquees comme imprimees dans '
+          "l'historique. Cette action est definitive.",
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Annuler'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Confirmer'),
+          ),
+        ],
+      ),
+    );
+    if (sure != true) return;
+
+    ConfirmResult? result;
+    await _runStep("Confirmation de l'impression...", () async {
+      result = await _batches.confirm(_batchId!, _status);
+    });
+    final confirmed = result;
+    if (confirmed == null || !mounted) return;
+
+    if (!confirmed.ok) {
+      setState(() {
+        _status = BatchStatus.brouillon;
+        draft.invalidateHistory(confirmed.conflicts);
+      });
+      _showSnackBar(
+        "Carte(s) imprimee(s) entre-temps par un autre lot : "
+        "${confirmed.conflicts.join(', ')}. Verifiez l'historique a nouveau.",
+        isError: true,
+      );
       return;
     }
 
-    final files = draft.cardsToPrint.map((c) => File(c.sourcePath)).toList();
-    try {
-      _setBusy(true, 'Generation du PDF...');
-      final dir = await getApplicationDocumentsDirectory();
-      final pdfPath =
-          '${dir.path}/cartes_classees_${DateTime.now().millisecondsSinceEpoch}.pdf';
-      final pdfFile = await PdfService.generateCardGridPdf(files, pdfPath);
-      _setBusy(false);
+    setState(() => _status = BatchStatus.impressionConfirmee);
+    final username = AuthService.instance.currentUser?.username ?? 'Inconnu';
+    await DatabaseService.instance.logActivity(
+      username,
+      'Classement',
+      'Lot ${_batchId!} confirme : ${confirmed.printed} carte(s), '
+          '${confirmed.reprints} reimpression(s).',
+      count: confirmed.printed,
+    );
+    // Notification provisoire, sans PDF ni nom d'étudiant (les rapports
+    // passent côté serveur à l'étape suivante).
+    TelegramService.instance.isConfigured().then((isConfig) {
+      if (isConfig) {
+        TelegramService.instance.sendMessage(
+          "Impression confirmee par '$username' :\n"
+          "- Lot : ${_batchId!}\n"
+          "- Cartes : ${confirmed.printed}\n"
+          "- Reimpressions : ${confirmed.reprints}",
+        );
+      }
+    });
+    _showSnackBar(
+      'Impression confirmee : ${confirmed.printed} carte(s), '
+      '${confirmed.reprints} reimpression(s).',
+    );
+  }
 
-      final username = AuthService.instance.currentUser?.username ?? 'Inconnu';
-      final details =
-          'Generation PDF A4 avec ${files.length} cartes '
-          '(${draft.reprintCount} reimpression(s)).';
-      await DatabaseService.instance.logActivity(
-        username,
-        'Classement',
-        details,
-        count: files.length,
-      );
-      await AuthService.instance.syncActivityToFirestore(
-        'Classement',
-        details,
-        files.length,
-      );
-
-      TelegramService.instance.isConfigured().then((isConfig) {
-        if (isConfig) {
-          TelegramService.instance.sendDocument(
-            pdfFile,
-            "Rapport de classement par '$username' :\n"
-            "- Cartes : ${files.length}\n"
-            "- Reimpressions : ${draft.reprintCount}\n"
-            "- Doublons exacts ignores : ${draft.exactDuplicatesRemoved}",
-          );
-        }
-      });
-
-      if (!mounted) return;
-      await showDialog<void>(
-        context: context,
-        barrierDismissible: false,
-        builder: (ctx) => AlertDialog(
-          title: const Text('PDF genere'),
-          content: Text(
-            'Cartes : ${files.length}\n'
-            'Reimpressions : ${draft.reprintCount}\n'
-            'Doublons exacts ignores : ${draft.exactDuplicatesRemoved}',
+  Future<void> _cancelBatch() async {
+    final controller = TextEditingController();
+    final reason = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Annuler le lot'),
+        content: TextField(
+          controller: controller,
+          maxLength: 200,
+          decoration: const InputDecoration(
+            hintText: "Motif d'annulation (facultatif)",
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('Fermer'),
-            ),
-            ElevatedButton.icon(
-              icon: const Icon(Icons.share),
-              label: const Text('Partager le PDF'),
-              onPressed: () {
-                SharePlus.instance.share(
-                  ShareParams(files: [XFile(pdfFile.path)]),
-                );
-                Navigator.pop(ctx);
-              },
-            ),
-          ],
         ),
-      );
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Retour'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, controller.text),
+            child: const Text('Annuler le lot'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (reason == null) return;
+    if (_batchId == null) {
+      // Brouillon jamais envoyé au serveur : rien à tracer.
       if (mounted) Navigator.of(context).pop();
-    } catch (_) {
-      _setBusy(false);
-      _showSnackBar('Generation du PDF impossible. Reessayez.', isError: true);
+      return;
     }
+    await _runStep('Annulation...', () async {
+      await _batches.transition(
+        _batchId!,
+        _status,
+        BatchStatus.annule,
+        reason: reason,
+      );
+      setState(() => _status = BatchStatus.annule);
+    });
   }
 
   // ── Interface ───────────────────────────────────────────────────────────
@@ -261,7 +420,17 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
   Widget build(BuildContext context) {
     final draft = _draft;
     return Scaffold(
-      appBar: AppBar(title: const Text("Lot de cartes d'etudiant")),
+      appBar: AppBar(
+        title: const Text("Lot de cartes d'etudiant"),
+        actions: [
+          if (!_status.isTerminal)
+            IconButton(
+              tooltip: 'Annuler le lot',
+              icon: const Icon(Icons.cancel_outlined),
+              onPressed: _isBusy ? null : _cancelBatch,
+            ),
+        ],
+      ),
       body: Stack(
         children: [
           if (draft != null) _buildContent(draft),
@@ -294,6 +463,8 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
       children: [
+        _buildStatusBanner(),
+        const SizedBox(height: 12),
         Text(
           '${draft.cards.length} carte(s) importee(s)'
           '${draft.exactDuplicatesRemoved > 0 ? ' — ${draft.exactDuplicatesRemoved} doublon(s) exact(s) ecarte(s)' : ''}.\n'
@@ -328,7 +499,7 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
                     child: TextFormField(
                       key: ValueKey('identifiant_$index'),
                       initialValue: card.identifierInput,
-                      enabled: !removed,
+                      enabled: !removed && _isEditable,
                       textCapitalization: TextCapitalization.characters,
                       decoration: InputDecoration(
                         labelText: 'Carte ${index + 1} — ${draft.idType.label}',
@@ -346,7 +517,7 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
               ),
               const SizedBox(height: 8),
               _buildStatus(card),
-              _buildDecisionButtons(index, card),
+              if (_isEditable) _buildDecisionButtons(index, card),
             ],
           ),
         ),
@@ -455,12 +626,79 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
     );
   }
 
-  Widget _buildBottomBar(StudentBatchDraft draft) {
-    final issues = draft.blockingIssues();
+  Widget _buildStatusBanner() {
+    final color = switch (_status) {
+      BatchStatus.impressionConfirmee => Colors.green.shade700,
+      BatchStatus.annule => Colors.grey.shade700,
+      _ => Theme.of(context).colorScheme.primary,
+    };
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.08),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: color.withValues(alpha: 0.3)),
+      ),
+      child: Text(
+        'Etat du lot : ${_status.label}'
+        '${_batchId == null ? '' : '  ·  Lot ${_batchId!}'}',
+        style: TextStyle(color: color, fontWeight: FontWeight.w600),
+      ),
+    );
+  }
+
+  /// Boutons d'action selon l'état serveur du lot.
+  List<Widget> _actionsForStatus(StudentBatchDraft draft, bool hasIssues) {
     final canCheck =
         draft.keysToCheck.isNotEmpty &&
         draft.cardsToPrint.every((c) => c.identifier != null) &&
         draft.duplicateIdentifiers.isEmpty;
+    Widget primary(String label, IconData icon, VoidCallback? onPressed) =>
+        ElevatedButton.icon(
+          icon: Icon(icon),
+          label: Text(label),
+          onPressed: _isBusy ? null : onPressed,
+        );
+    Widget secondary(String label, IconData icon, VoidCallback? onPressed) =>
+        OutlinedButton.icon(
+          icon: Icon(icon),
+          label: Text(label),
+          onPressed: _isBusy ? null : onPressed,
+        );
+
+    return switch (_status) {
+      BatchStatus.brouillon => [
+        secondary(
+          'Verifier',
+          Icons.cloud_sync_outlined,
+          canCheck ? _checkHistory : null,
+        ),
+        primary(
+          'Valider le lot',
+          Icons.fact_check_outlined,
+          hasIssues ? null : _submit,
+        ),
+      ],
+      BatchStatus.controle => [
+        secondary('Modifier', Icons.edit_outlined, _backToDraft),
+        primary('Preparer le PDF', Icons.picture_as_pdf, _preparePdf),
+      ],
+      BatchStatus.pdfPrepare => [
+        secondary('Enregistrer', Icons.save_alt, _saveLocally),
+        primary("Envoyer a l'imprimerie", Icons.send, _sendToPrinter),
+      ],
+      BatchStatus.enregistreLocal || BatchStatus.envoyeImprimerie => [
+        primary("Confirmer l'impression", Icons.verified, _confirmPrint),
+      ],
+      BatchStatus.impressionConfirmee || BatchStatus.annule => [
+        primary('Fermer', Icons.check, () => Navigator.of(context).pop()),
+      ],
+    };
+  }
+
+  Widget _buildBottomBar(StudentBatchDraft draft) {
+    final issues = _isEditable ? draft.blockingIssues() : const <String>[];
+    final actions = _actionsForStatus(draft, issues.isNotEmpty);
     return SafeArea(
       child: Padding(
         padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
@@ -480,23 +718,10 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
               ),
             Row(
               children: [
-                Expanded(
-                  child: OutlinedButton.icon(
-                    icon: const Icon(Icons.cloud_sync_outlined),
-                    label: const Text('Verifier'),
-                    onPressed: _isBusy || !canCheck ? null : _checkHistory,
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: ElevatedButton.icon(
-                    icon: const Icon(Icons.picture_as_pdf),
-                    label: const Text('Generer le PDF'),
-                    onPressed: _isBusy || issues.isNotEmpty
-                        ? null
-                        : _generatePdf,
-                  ),
-                ),
+                for (var i = 0; i < actions.length; i++) ...[
+                  if (i > 0) const SizedBox(width: 12),
+                  Expanded(child: actions[i]),
+                ],
               ],
             ),
           ],

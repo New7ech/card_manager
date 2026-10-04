@@ -8,6 +8,8 @@ import '../core/services/role_policy.dart';
 class _DashboardUserStats {
   final int activeUsers;
   final int classifiedCards;
+  final int confirmedPrints;
+  final int reprints;
   final int duplicatedCards;
   final int ocrCards;
   final List<MapEntry<String, int>> topClassifiers;
@@ -15,6 +17,8 @@ class _DashboardUserStats {
   const _DashboardUserStats({
     required this.activeUsers,
     required this.classifiedCards,
+    required this.confirmedPrints,
+    required this.reprints,
     required this.duplicatedCards,
     required this.ocrCards,
     required this.topClassifiers,
@@ -291,6 +295,8 @@ class _AdminScreenState extends State<AdminScreen> {
           'stats.classement': 0,
           'stats.duplication': 0,
           'stats.ocr': 0,
+          'stats.impressionsConfirmees': 0,
+          'stats.reimpressions': 0,
         });
         final details = 'Compteurs remis a zero pour ${user.username}';
         await DatabaseService.instance.logActivity(
@@ -420,6 +426,8 @@ class _AdminScreenState extends State<AdminScreen> {
         final dashboardStats = _dashboardStatsFromUsers(snapshot.data!.docs);
         final activeUsers = dashboardStats.activeUsers;
         final classifiedCards = dashboardStats.classifiedCards;
+        final confirmedPrints = dashboardStats.confirmedPrints;
+        final reprints = dashboardStats.reprints;
         final duplicatedCards = dashboardStats.duplicatedCards;
         final ocrCards = dashboardStats.ocrCards;
         final topClassifiers = dashboardStats.topClassifiers;
@@ -504,6 +512,8 @@ class _AdminScreenState extends State<AdminScreen> {
                     _buildKpiGrid(
                       activeUsers: activeUsers,
                       classifiedCards: classifiedCards,
+                      confirmedPrints: confirmedPrints,
+                      reprints: reprints,
                       ocrCards: ocrCards,
                       duplicatedCards: duplicatedCards,
                       primary: primaryColor,
@@ -546,6 +556,8 @@ class _AdminScreenState extends State<AdminScreen> {
   ) {
     var activeUsers = 0;
     var classifiedCards = 0;
+    var confirmedPrints = 0;
+    var reprints = 0;
     var duplicatedCards = 0;
     var ocrCards = 0;
     final topClassifiers = <MapEntry<String, int>>[];
@@ -556,14 +568,18 @@ class _AdminScreenState extends State<AdminScreen> {
         activeUsers++;
       }
 
-      final classement = _readUserStat(data, 'classement');
-      classifiedCards += classement;
+      // `classement` : ancien compteur (PDF générés avant le contrôle des
+      // réimpressions), gelé. Les impressions confirmées font désormais foi.
+      classifiedCards += _readUserStat(data, 'classement');
+      final confirmed = _readUserStat(data, 'impressionsConfirmees');
+      confirmedPrints += confirmed;
+      reprints += _readUserStat(data, 'reimpressions');
       duplicatedCards += _readUserStat(data, 'duplication');
       ocrCards += _readUserStat(data, 'ocr');
 
-      if (classement > 0) {
+      if (confirmed > 0) {
         topClassifiers.add(
-          MapEntry(data['username']?.toString() ?? 'Utilisateur', classement),
+          MapEntry(data['username']?.toString() ?? 'Utilisateur', confirmed),
         );
       }
     }
@@ -573,6 +589,8 @@ class _AdminScreenState extends State<AdminScreen> {
     return _DashboardUserStats(
       activeUsers: activeUsers,
       classifiedCards: classifiedCards,
+      confirmedPrints: confirmedPrints,
+      reprints: reprints,
       duplicatedCards: duplicatedCards,
       ocrCards: ocrCards,
       topClassifiers: topClassifiers.take(5).toList(),
@@ -659,6 +677,8 @@ class _AdminScreenState extends State<AdminScreen> {
   Widget _buildKpiGrid({
     required int activeUsers,
     required int classifiedCards,
+    required int confirmedPrints,
+    required int reprints,
     required int ocrCards,
     required int duplicatedCards,
     required Color primary,
@@ -683,10 +703,22 @@ class _AdminScreenState extends State<AdminScreen> {
             color: primary,
           ),
           _buildKpiCard(
+            icon: Icons.verified_rounded,
+            value: confirmedPrints.toString(),
+            label: 'Impressions confirmées',
+            color: secondary,
+          ),
+          _buildKpiCard(
+            icon: Icons.replay_rounded,
+            value: reprints.toString(),
+            label: 'Réimpressions',
+            color: Colors.red.shade700,
+          ),
+          _buildKpiCard(
             icon: Icons.grid_view_rounded,
             value: classifiedCards.toString(),
-            label: 'Cartes classées',
-            color: secondary,
+            label: 'Cartes classées (ancien compteur)',
+            color: Colors.blueGrey,
           ),
           _buildKpiCard(
             icon: Icons.document_scanner_rounded,

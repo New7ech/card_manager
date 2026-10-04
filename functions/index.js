@@ -6,6 +6,8 @@ const { initializeApp } = require('firebase-admin/app');
 const { getFirestore, FieldValue } = require('firebase-admin/firestore');
 
 const { validateRoleChange } = require('./roles');
+const { BatchError } = require('./batches');
+const batchOps = require('./batch_ops');
 
 initializeApp();
 
@@ -69,3 +71,34 @@ exports.setUserRole = onCall(async (request) => {
 
   return { ok: true };
 });
+
+// Enveloppe commune : authentification obligatoire, erreurs métier
+// converties en HttpsError (messages en français pour l'application).
+function batchCallable(operation) {
+  return onCall(async (request) => {
+    const callerUid = request.auth?.uid;
+    if (!callerUid) {
+      throw new HttpsError('unauthenticated', 'Connexion requise.');
+    }
+    try {
+      return await operation(getFirestore(), callerUid, request.data);
+    } catch (e) {
+      if (e instanceof BatchError) {
+        throw new HttpsError(e.code, e.message, e.details);
+      }
+      throw e;
+    }
+  });
+}
+
+/** Lot : brouillon -> contrôlé (historique relu sur le serveur). */
+exports.submitBatch = batchCallable(batchOps.submitBatch);
+
+/** Lot : transitions hors confirmation (voir batch_state.js). */
+exports.transitionBatch = batchCallable(batchOps.transitionBatch);
+
+/** Lot : confirmation d'impression atomique + journal print_events. */
+exports.confirmBatch = batchCallable(batchOps.confirmBatch);
+
+/** Carte de visite : trace d'une duplication. */
+exports.recordDuplication = batchCallable(batchOps.recordDuplication);

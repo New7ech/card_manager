@@ -160,9 +160,9 @@ class AuthService {
     final firebaseUser = _auth.currentUser;
     if (firebaseUser == null) return;
 
+    // Impressions et duplications sont comptées par les Cloud Functions
+    // (confirmBatch, recordDuplication) ; seul l'OCR de maintenance reste ici.
     final statField = switch (action) {
-      'Classement' => 'stats.classement',
-      'Duplication' => 'stats.duplication',
       'OCR' => 'stats.ocr',
       _ => null,
     };

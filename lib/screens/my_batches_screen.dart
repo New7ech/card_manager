@@ -1,0 +1,197 @@
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:flutter/material.dart';
+
+import '../core/services/auth_service.dart';
+import '../core/services/batch_service.dart';
+import '../core/services/batch_state.dart';
+import '../core/services/database_service.dart';
+import '../core/services/role_policy.dart';
+
+/// Lots de l'opérateur non terminés : permet de confirmer plus tard
+/// l'impression d'un lot enregistré ou envoyé à l'imprimerie, ou d'annuler.
+class MyBatchesScreen extends StatefulWidget {
+  const MyBatchesScreen({super.key});
+
+  @override
+  State<MyBatchesScreen> createState() => _MyBatchesScreenState();
+}
+
+class _MyBatchesScreenState extends State<MyBatchesScreen> {
+  bool _isBusy = false;
+
+  void _showSnackBar(String message, {bool isError = false}) {
+    if (!mounted) return;
+    // Le dernier message remplace le précédent (pas de file d'attente).
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(message),
+          backgroundColor: isError ? Colors.red.shade800 : null,
+        ),
+      );
+  }
+
+  Future<void> _run(Future<void> Function() step) async {
+    setState(() => _isBusy = true);
+    try {
+      await step();
+    } on BatchException catch (e) {
+      _showSnackBar(e.message, isError: true);
+    } on AccessDeniedException catch (e) {
+      _showSnackBar(e.message, isError: true);
+    } finally {
+      if (mounted) setState(() => _isBusy = false);
+    }
+  }
+
+  Future<bool> _ask(String title, String message) async {
+    final answer = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(title),
+        content: Text(message),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Retour'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Confirmer'),
+          ),
+        ],
+      ),
+    );
+    return answer == true;
+  }
+
+  Future<void> _confirm(String batchId, BatchStatus status, int count) async {
+    final sure = await _ask(
+      "Confirmer l'impression",
+      'Confirmez-vous que les $count carte(s) du lot ont bien ete imprimees ? '
+          'Cette action est definitive.',
+    );
+    if (!sure) return;
+    await _run(() async {
+      final result = await BatchService.instance.confirm(batchId, status);
+      if (!result.ok) {
+        _showSnackBar(
+          'Carte(s) imprimee(s) entre-temps : ${result.conflicts.join(', ')}. '
+          'Le lot est revenu en brouillon.',
+          isError: true,
+        );
+        return;
+      }
+      await DatabaseService.instance.logActivity(
+        AuthService.instance.currentUser?.username ?? 'Inconnu',
+        'Classement',
+        'Lot $batchId confirme : ${result.printed} carte(s), '
+            '${result.reprints} reimpression(s).',
+        count: result.printed,
+      );
+      _showSnackBar('Impression confirmee : ${result.printed} carte(s).');
+    });
+  }
+
+  Future<void> _cancel(String batchId, BatchStatus status) async {
+    final sure = await _ask('Annuler le lot', 'Le lot sera annule.');
+    if (!sure) return;
+    await _run(
+      () =>
+          BatchService.instance.transition(batchId, status, BatchStatus.annule),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final uid = AuthService.instance.currentUser?.id ?? '';
+    return Scaffold(
+      appBar: AppBar(title: const Text('Mes lots en cours')),
+      body: StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+        stream: FirebaseFirestore.instance
+            .collection('batches')
+            .where('ownerUid', isEqualTo: uid)
+            .snapshots(),
+        builder: (context, snapshot) {
+          if (snapshot.hasError) {
+            return const Center(child: Text('Impossible de charger les lots.'));
+          }
+          if (!snapshot.hasData) {
+            return const Center(child: CircularProgressIndicator());
+          }
+          final docs = snapshot.data!.docs.where((doc) {
+            final status = BatchStatus.tryParse(
+              doc.data()['status'] as String?,
+            );
+            return status != null && !status.isTerminal;
+          }).toList();
+          if (docs.isEmpty) {
+            return const Center(child: Text('Aucun lot en cours.'));
+          }
+          return ListView(
+            padding: const EdgeInsets.all(16),
+            children: [for (final doc in docs) _buildTile(doc)],
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildTile(QueryDocumentSnapshot<Map<String, dynamic>> doc) {
+    final data = doc.data();
+    final status = BatchStatus.tryParse(data['status'] as String?)!;
+    final count = (data['cardCount'] as num?)?.toInt() ?? 0;
+    final reprints = (data['reprintCount'] as num?)?.toInt() ?? 0;
+    final canConfirm = BatchStateMachine.canTransition(
+      status,
+      BatchStatus.impressionConfirmee,
+    );
+    return Card(
+      margin: const EdgeInsets.only(bottom: 12),
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Lot ${doc.id}',
+              style: const TextStyle(fontWeight: FontWeight.bold),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              '${status.label} · $count carte(s) · $reprints reimpression(s)',
+            ),
+            if (status == BatchStatus.controle ||
+                status == BatchStatus.brouillon)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Text(
+                  'Le PDF doit etre prepare depuis l\'ecran du lot ; '
+                  'vous pouvez seulement annuler ce lot ici.',
+                  style: TextStyle(color: Colors.grey.shade600, fontSize: 12),
+                ),
+              ),
+            Wrap(
+              alignment: WrapAlignment.end,
+              spacing: 8,
+              children: [
+                TextButton(
+                  onPressed: _isBusy ? null : () => _cancel(doc.id, status),
+                  child: const Text('Annuler'),
+                ),
+                if (canConfirm)
+                  ElevatedButton(
+                    onPressed: _isBusy
+                        ? null
+                        : () => _confirm(doc.id, status, count),
+                    child: const Text("Confirmer l'impression"),
+                  ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
