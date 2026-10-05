@@ -18,7 +18,8 @@ class ConfirmResult {
   final int printed;
   final int reprints;
 
-  /// Cartes imprimées entre-temps par un autre lot, sans motif.
+  /// Clés des cartes imprimées entre-temps par un autre lot, sans motif
+  /// (libellé : CardIdentifier.labelOfKey).
   final List<String> conflicts;
 
   /// État du lot après l'opération.

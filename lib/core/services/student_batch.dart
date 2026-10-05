@@ -32,7 +32,14 @@ enum CardDecision {
 
 class BatchCard {
   final String sourcePath;
+
+  /// Matricule saisi (facultatif) ; vide = identifiant automatique.
   String identifierInput = '';
+
+  /// Empreinte du fichier, calculée à l'import (identifiant par défaut).
+  CardIdentifier? fingerprint;
+
+  /// Identifiant retenu : matricule saisi s'il est valide, sinon empreinte.
   CardIdentifier? identifier;
   String? identifierError;
   HistoryStatus historyStatus = HistoryStatus.nonVerifie;
@@ -62,17 +69,35 @@ class StudentBatchDraft {
     this.exactDuplicatesRemoved = 0,
   }) : cards = sourcePaths.map(BatchCard.new).toList();
 
-  /// Saisie ou correction de l'identifiant : invalide le contrôle de cette
-  /// carte (historique et décision doivent être refaits).
+  /// Empreinte du fichier (SHA-256 hexadécimal), calculée à l'import : elle
+  /// devient l'identifiant si aucun matricule n'est saisi.
+  void setFingerprint(int index, String sha256Hex) {
+    final card = cards[index];
+    card.fingerprint = CardIdentifier.fromFingerprint(sha256Hex);
+    if (card.identifierInput.trim().isEmpty) {
+      card.identifier = card.fingerprint;
+      _invalidate(card);
+    }
+  }
+
+  /// Saisie ou correction du matricule (facultatif) : invalide le contrôle
+  /// de cette carte (historique et décision doivent être refaits). Vide =
+  /// retour à l'identifiant automatique (empreinte).
   void setIdentifier(int index, String raw) {
     final card = cards[index];
     card.identifierInput = raw;
     card.identifierError = null;
-    card.identifier = CardIdentifier.tryParse(
-      idType,
-      raw,
-      onError: (message) => card.identifierError = message,
-    );
+    card.identifier = raw.trim().isEmpty
+        ? card.fingerprint
+        : CardIdentifier.tryParse(
+            idType,
+            raw,
+            onError: (message) => card.identifierError = message,
+          );
+    _invalidate(card);
+  }
+
+  void _invalidate(BatchCard card) {
     card.historyStatus = HistoryStatus.nonVerifie;
     card.history = null;
     if (card.decision != CardDecision.retirer) {
@@ -105,10 +130,10 @@ class StudentBatchDraft {
 
   /// Le serveur a signalé un historique modifié pour ces identifiants :
   /// leurs cartes redeviennent « non vérifiées » (décision à refaire).
-  void invalidateHistory(Iterable<String> identifierValues) {
-    final values = identifierValues.toSet();
+  void invalidateHistory(Iterable<String> cardKeys) {
+    final keys = cardKeys.toSet();
     for (final card in cards) {
-      if (card.identifier == null || !values.contains(card.identifier!.value)) {
+      if (card.identifier == null || !keys.contains(card.identifier!.key)) {
         continue;
       }
       card.historyStatus = HistoryStatus.nonVerifie;

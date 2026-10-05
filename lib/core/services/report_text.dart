@@ -4,6 +4,13 @@
 // listées (identifiant + motif).
 
 import 'batch_state.dart';
+import 'card_identifier.dart';
+
+// Matricule, ou « empreinte XXXXXXXX » pour un identifiant automatique.
+String _cardLabel(Map<String, dynamic> event) {
+  final key = event['cardKey'];
+  return key is String ? CardIdentifier.labelOfKey(key) : '${event['value']}';
+}
 
 String _formatDate(DateTime? date) {
   if (date == null) return 'inconnue';
@@ -43,7 +50,7 @@ String buildBatchReport({
     lines.add('Reimpressions :');
     for (final e in reprints) {
       lines.add(
-        '- ${e['value']} (impression n.${e['printIndex']}) - motif : ${e['reason']}',
+        '- ${_cardLabel(e)} (impression n.${e['printIndex']}) - motif : ${e['reason']}',
       );
     }
   }

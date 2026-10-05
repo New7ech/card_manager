@@ -4,13 +4,14 @@ import '../core/services/card_identifier.dart';
 
 /// Cartes imprimées entre-temps par un autre lot pendant une confirmation
 /// en cours : un motif de réimpression est exigé pour chacune avant de
-/// reprendre. Retourne clé de carte -> motif, ou `null` si abandon.
+/// reprendre. [conflictKeys] : clés `cards/{key}`. Retourne clé -> motif, ou
+/// `null` si abandon.
 Future<Map<String, String>?> askConflictReasons(
   BuildContext context,
-  List<String> conflictValues,
+  List<String> conflictKeys,
 ) async {
   final controllers = {
-    for (final value in conflictValues) value: TextEditingController(),
+    for (final key in conflictKeys) key: TextEditingController(),
   };
   final ok = await showDialog<bool>(
     context: context,
@@ -32,7 +33,9 @@ Future<Map<String, String>?> askConflictReasons(
               TextField(
                 controller: entry.value,
                 maxLength: 200,
-                decoration: InputDecoration(labelText: 'Motif — ${entry.key}'),
+                decoration: InputDecoration(
+                  labelText: 'Motif — ${CardIdentifier.labelOfKey(entry.key)}',
+                ),
               ),
           ],
         ),
@@ -51,8 +54,7 @@ Future<Map<String, String>?> askConflictReasons(
   );
   final reasons = <String, String>{};
   for (final entry in controllers.entries) {
-    final id = CardIdentifier.tryParse(CardIdType.matricule, entry.key);
-    if (id != null) reasons[id.key] = entry.value.text.trim();
+    reasons[entry.key] = entry.value.text.trim();
     entry.value.dispose();
   }
   return ok == true ? reasons : null;

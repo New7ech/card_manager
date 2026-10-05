@@ -184,7 +184,7 @@ class _AdminHistoryTabState extends State<AdminHistoryTab> {
                 color: event['kind'] == 'reprint' ? Colors.red.shade700 : null,
               ),
               title: Text(
-                '${event['value'] ?? event['cardKey']} · '
+                '${CardIdentifier.labelOfKey('${event['cardKey']}')} · '
                 '${event['kind'] == 'reprint' ? 'Reimpression' : 'Impression'}'
                 ' n.${event['printIndex'] ?? '?'}',
               ),

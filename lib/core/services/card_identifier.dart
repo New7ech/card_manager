@@ -1,10 +1,16 @@
 // Identifiant unique d'une carte d'étudiant : clé de l'historique central
 // `cards/{key}`. Jamais le nom + prénom (homonymes, fautes d'OCR).
+//
+// Par défaut, l'identifiant est l'EMPREINTE du fichier image (SHA-256),
+// calculée automatiquement : réimprimer le même fichier est détecté sans
+// aucune saisie. Un matricule saisi (facultatif) la remplace et reste plus
+// fiable : une carte re-photographiée change d'empreinte.
 
 enum CardIdType {
   matricule('matricule', 'Matricule'),
   qr('qr', 'QR code'),
-  barcode('barcode', 'Code-barres');
+  barcode('barcode', 'Code-barres'),
+  empreinte('empreinte', 'Empreinte image');
 
   final String value;
   final String label;
@@ -55,6 +61,35 @@ class CardIdentifier {
     return CardIdentifier._(type, value);
   }
 
+  /// Identifiant automatique : empreinte SHA-256 (hexadécimal) du fichier,
+  /// tronquée à 128 bits (32 caractères), largement suffisant contre les
+  /// collisions accidentelles.
+  factory CardIdentifier.fromFingerprint(String sha256Hex) {
+    final value = sha256Hex.toUpperCase().substring(0, 32);
+    return CardIdentifier._(CardIdType.empreinte, value);
+  }
+
+  /// Reconstruit l'identifiant depuis une clé `cards/{key}`.
+  static CardIdentifier? fromKey(String key) {
+    final separator = key.indexOf('_');
+    if (separator <= 0) return null;
+    final type = CardIdType.tryParse(key.substring(0, separator));
+    if (type == null) return null;
+    return CardIdentifier._(
+      type,
+      Uri.decodeComponent(key.substring(separator + 1)),
+    );
+  }
+
+  bool get isAutomatic => type == CardIdType.empreinte;
+
+  /// Libellé court pour l'interface et les rapports.
+  String get label =>
+      isAutomatic ? 'empreinte ${value.substring(0, 8)}' : value;
+
+  /// Libellé d'une clé de carte (repli : la clé brute).
+  static String labelOfKey(String key) => fromKey(key)?.label ?? key;
+
   /// Identifiant du document `cards/{key}` : type + valeur encodée
   /// (un '/' est interdit dans un identifiant de document Firestore).
   String get key => '${type.value}_${Uri.encodeComponent(value)}';
@@ -67,5 +102,5 @@ class CardIdentifier {
   int get hashCode => Object.hash(type, value);
 
   @override
-  String toString() => '${type.label} $value';
+  String toString() => isAutomatic ? 'Carte ($label)' : '${type.label} $value';
 }

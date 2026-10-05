@@ -10,6 +10,7 @@ import 'conflict_reasons_dialog.dart';
 import '../core/services/auth_service.dart';
 import '../core/services/batch_service.dart';
 import '../core/services/batch_state.dart';
+import '../core/services/card_identifier.dart';
 import '../core/services/database_service.dart';
 import '../core/services/file_service.dart';
 import '../core/services/hash_service.dart';
@@ -88,26 +89,42 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
       await _resumeDraft(saved);
       return;
     }
+    StudentBatchDraft draft;
     try {
       final result = await HashService.processDuplicates(widget.files);
-      if (!mounted) return;
-      setState(() {
-        _draft = StudentBatchDraft(
-          sourcePaths: result.uniqueFiles.map((f) => f.path).toList(),
-          exactDuplicatesRemoved: result.duplicates.length,
-        );
-        _isBusy = false;
-      });
+      draft = StudentBatchDraft(
+        sourcePaths: result.uniqueFiles.map((f) => f.path).toList(),
+        exactDuplicatesRemoved: result.duplicates.length,
+      );
     } catch (_) {
-      if (!mounted) return;
-      setState(() {
-        _draft = StudentBatchDraft(
-          sourcePaths: widget.files.map((f) => f.path).toList(),
-        );
-        _isBusy = false;
-      });
+      draft = StudentBatchDraft(
+        sourcePaths: widget.files.map((f) => f.path).toList(),
+      );
     }
+    _setBusy(true, 'Calcul des identifiants automatiques...');
+    await _computeFingerprints(draft);
+    if (!mounted) return;
+    setState(() {
+      _draft = draft;
+      _isBusy = false;
+    });
     _persist();
+  }
+
+  /// Identifiant automatique de chaque carte : empreinte SHA-256 du fichier
+  /// (aucune saisie). Un fichier illisible reste sans identifiant : un
+  /// matricule devra alors être saisi.
+  Future<void> _computeFingerprints(StudentBatchDraft draft) async {
+    for (var i = 0; i < draft.cards.length; i++) {
+      try {
+        final hash = await HashService.calculateSha256(
+          File(draft.cards[i].sourcePath),
+        );
+        draft.setFingerprint(i, hash);
+      } catch (_) {
+        // Fichier illisible : saisie du matricule obligatoire.
+      }
+    }
   }
 
   // ── Hors ligne : brouillon local et resynchronisation ───────────────────
@@ -115,8 +132,11 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
   /// Reprend un brouillon sauvegardé : identifiants restaurés, historique à
   /// revérifier en ligne, état du lot relu sur le serveur s'il existe.
   Future<void> _resumeDraft(SavedStudentDraft saved) async {
+    final draft = saved.toDraft();
+    await _computeFingerprints(draft);
+    if (!mounted) return;
     setState(() {
-      _draft = saved.toDraft();
+      _draft = draft;
       _batchId = saved.batchId;
       _requestedBatchId = saved.pendingBatchId;
       _status = saved.status;
@@ -432,7 +452,8 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
         _persist();
         _showSnackBar(
           "Carte(s) imprimee(s) entre-temps par un autre lot : "
-          "${confirmed.conflicts.join(', ')}. Verifiez l'historique a nouveau.",
+          "${confirmed.conflicts.map(CardIdentifier.labelOfKey).join(', ')}. "
+          "Verifiez l'historique a nouveau.",
           isError: true,
         );
         return;
@@ -572,8 +593,10 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
         Text(
           '${draft.cards.length} carte(s) importee(s)'
           '${draft.exactDuplicatesRemoved > 0 ? ' — ${draft.exactDuplicatesRemoved} doublon(s) exact(s) ecarte(s)' : ''}.\n'
-          'Saisissez le ${draft.idType.label.toLowerCase()} de chaque carte, '
-          "puis verifiez l'historique avant de generer le PDF.",
+          'Chaque carte est identifiee automatiquement par son fichier. '
+          'Le matricule est facultatif : saisissez-le si possible, il '
+          'detecte aussi une carte re-photographiee. Verifiez ensuite '
+          "l'historique avant de generer le PDF.",
           style: TextStyle(color: Colors.grey.shade700, fontSize: 13),
         ),
         const SizedBox(height: 12),
@@ -606,7 +629,15 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
                       enabled: !removed && _isEditable,
                       textCapitalization: TextCapitalization.characters,
                       decoration: InputDecoration(
-                        labelText: 'Carte ${index + 1} — ${draft.idType.label}',
+                        labelText:
+                            'Carte ${index + 1} — ${draft.idType.label} '
+                            '(facultatif)',
+                        helperText: card.identifierInput.trim().isEmpty
+                            ? (card.fingerprint == null
+                                  ? 'Fichier illisible : matricule obligatoire'
+                                  : 'Identifiant automatique : '
+                                        '${card.fingerprint!.label}')
+                            : null,
                         errorText: card.identifierInput.isEmpty
                             ? null
                             : card.identifierError,

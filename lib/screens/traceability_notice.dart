@@ -5,7 +5,7 @@ import 'package:flutter/material.dart';
 /// Texte aligné sur le paragraphe de politique interne.
 const String traceabilityNotice =
     "L'application Card Manager enregistre, pour chaque impression de carte "
-    "d'etudiant confirmee, l'identifiant de la carte (matricule), la date, le "
+    "d'etudiant confirmee, l'identifiant de la carte (matricule, ou a defaut une empreinte du fichier image), la date, le "
     "compte de l'operateur et, en cas de reimpression, le motif saisi. Les "
     'duplications de cartes de visite sont egalement tracees.\n\n'
     'Ces informations servent uniquement a prevenir les reimpressions non '

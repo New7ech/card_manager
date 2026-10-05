@@ -91,18 +91,14 @@ class MemoryBatchBackend implements BatchBackend {
     final itemKeys = List<String>.from(b['itemKeys'] as List);
     final confirmed = List<String>.from(b['confirmedKeys'] as List);
     final reasons = Map<String, dynamic>.from(b['reasons'] as Map);
-    final items = List<Map<String, dynamic>>.from(b['items'] as List);
     final pending = itemKeys
         .where((k) => !confirmed.contains(k))
         .take(maxCards)
         .toList();
-    String valueOf(String key) =>
-        items.firstWhere((i) => i['key'] == key)['value'] as String;
 
     final conflicts = [
       for (final k in pending)
-        if ((cards[k] ?? 0) > 0 && (reasons[k] as String? ?? '').isEmpty)
-          valueOf(k),
+        if ((cards[k] ?? 0) > 0 && (reasons[k] as String? ?? '').isEmpty) k,
     ];
     if (conflicts.isNotEmpty) {
       return ChunkOutcome(

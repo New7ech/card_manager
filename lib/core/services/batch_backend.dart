@@ -6,7 +6,7 @@ import 'batch_state.dart';
 class BatchException implements Exception {
   final String message;
 
-  /// Identifiants (matricules) des cartes en conflit avec l'historique.
+  /// Clés (`cards/{key}`) des cartes en conflit avec l'historique.
   final List<String> conflicts;
 
   const BatchException(this.message, {this.conflicts = const []});
@@ -22,8 +22,8 @@ class ChunkOutcome {
   final int printed;
   final int reprints;
 
-  /// Cartes imprimées entre-temps par un autre lot, sans motif dans ce lot :
-  /// rien n'a été écrit pour ce paquet.
+  /// Clés des cartes imprimées entre-temps par un autre lot, sans motif dans
+  /// ce lot : rien n'a été écrit pour ce paquet.
   final List<String> conflicts;
 
   /// Nombre de cartes déjà confirmées avant ce paquet.
@@ -209,7 +209,7 @@ class FirestoreBatchBackend implements BatchBackend {
             (cardSnaps[i].data()?['printCount'] as num?)?.toInt() ?? 0;
         final reason = (reasons[pending[i]] as String? ?? '').trim();
         if (printCount > 0 && reason.isEmpty) {
-          conflicts.add(valueOf(pending[i]));
+          conflicts.add(pending[i]);
         }
       }
       if (conflicts.isNotEmpty) {

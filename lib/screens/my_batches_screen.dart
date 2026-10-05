@@ -6,6 +6,7 @@ import 'conflict_reasons_dialog.dart';
 import '../core/services/auth_service.dart';
 import '../core/services/batch_service.dart';
 import '../core/services/batch_state.dart';
+import '../core/services/card_identifier.dart';
 import '../core/services/database_service.dart';
 import '../core/services/role_policy.dart';
 
@@ -84,7 +85,8 @@ class _MyBatchesScreenState extends State<MyBatchesScreen> {
       if (!result.ok) {
         if (result.status == BatchStatus.brouillon) {
           _showSnackBar(
-            'Carte(s) imprimee(s) entre-temps : ${result.conflicts.join(', ')}. '
+            'Carte(s) imprimee(s) entre-temps : '
+            '${result.conflicts.map(CardIdentifier.labelOfKey).join(', ')}. '
             "Le lot est revenu en brouillon : reprenez-le depuis « Classer "
             "carte d'etudiant ».",
             isError: true,

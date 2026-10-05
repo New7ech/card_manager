@@ -255,7 +255,7 @@ void main() {
       final result = await service.confirm(id, BatchStatus.envoyeImprimerie);
       expect(result.ok, isFalse);
       expect(result.status, BatchStatus.brouillon);
-      expect(result.conflicts, ['ETU-0002']);
+      expect(result.conflicts, [_key('ETU-0002')]);
       expect(backend.batches[id]!['status'], 'brouillon');
       expect(backend.cards[_key('ETU-0001')], isNull);
     });
@@ -267,7 +267,7 @@ void main() {
       final first = await service.confirm(id, BatchStatus.envoyeImprimerie);
       expect(first.ok, isFalse);
       expect(first.status, BatchStatus.confirmationEnCours);
-      expect(first.conflicts, [values[7]]);
+      expect(first.conflicts, [_key(values[7])]);
       expect(first.printed, 6);
 
       await expectLater(

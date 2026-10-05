@@ -7,6 +7,13 @@ class HashService {
     return md5.convert(bytes).toString();
   }
 
+  /// Empreinte SHA-256 du fichier : identifiant automatique d'une carte
+  /// d'étudiant (voir CardIdentifier.fromFingerprint).
+  static Future<String> calculateSha256(File file) async {
+    final bytes = await file.readAsBytes();
+    return sha256.convert(bytes).toString();
+  }
+
   /// Hash tous les fichiers en parallèle et retourne uniques + doublons.
   /// [onProgress] est appelé après chaque hash complété.
   static Future<HashResult> processDuplicates(

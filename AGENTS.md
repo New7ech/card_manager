@@ -18,7 +18,8 @@ les garanties reposent sur `firestore.rules` et sur des transactions Firestore c
 
 Outil interne utilisé par des employés pour :
 
-- Scanner/importer des photos de cartes d'étudiant, identifier chaque carte (matricule), vérifier
+- Scanner/importer des photos de cartes d'étudiant, identifier chaque carte (automatiquement par
+  l'empreinte du fichier, ou par matricule saisi), vérifier
   l'historique central des impressions, décider explicitement des réimpressions, générer un PDF
   planche A4 (action **Classement**, « Classer carte d'étudiant »).
 - Dupliquer une carte unique en N copies pour impression (action **Duplication**, « Classer carte de
@@ -148,9 +149,17 @@ explicite. Une version Blaze (Cloud Functions + Telegram automatique) existe dan
 
 ## 🪪 Identification des cartes et historique central
 
-- Chaque carte d'étudiant est identifiée par un `CardIdentifier` (aujourd'hui : **matricule saisi
-  ou corrigé à la main, obligatoire** ; l'OCR n'extrait que nom/prénom et aucun QR/code-barres
-  n'est lu). Nom + prénom ne servent **jamais** de clé.
+- Chaque carte d'étudiant est identifiée par un `CardIdentifier` :
+  - **par défaut, automatiquement** : empreinte SHA-256 du fichier image, tronquée à 32 caractères
+    (type `empreinte`, clé `empreinte_<hex>`), calculée à l'import (`HashService.calculateSha256`,
+    `StudentBatchDraft.setFingerprint`). Réimprimer le même fichier est détecté sans saisie ;
+  - **matricule facultatif** : s'il est saisi (et valide), il remplace l'empreinte. Il est plus
+    fiable : une carte re-photographiée ou modifiée change d'empreinte et paraîtrait inédite ;
+  - l'OCR n'extrait que nom/prénom et aucun QR/code-barres n'est lu. Nom + prénom ne servent
+    **jamais** de clé ; un identifiant attribué à chaque import (ex. nom d'utilisateur + numéro)
+    est proscrit car il rendrait toute réimpression « inédite ».
+- Les conflits et rapports désignent une carte par sa clé ; `CardIdentifier.labelOfKey` affiche le
+  matricule ou « empreinte XXXXXXXX ».
 - Historique central Firestore `cards/{type_valeurEncodée}` (ex. `matricule_ETU-0001`) :
   `idType`, `printCount`, `firstPrintedAt`, `lastPrintedAt`, `lastPrintedByUid`,
   `lastPrintedByName`, `lastBatchId`, `hasOperator` (repère de purge). Aucun nom d'étudiant.
@@ -158,7 +167,8 @@ explicite. Une version Blaze (Cloud Functions + Telegram automatique) existe dan
   transaction de confirmation d'un lot** (règle `cardPrintOk`) ou purge de rétention par un admin.
 - Avant tout PDF, `PrintHistoryService.fetch` lit l'historique avec `Source.server` : hors ligne
   ou en cas d'échec partiel, rien n'est déclaré « inédit » et la suite est bloquée.
-- `StudentBatchDraft.blockingIssues()` bloque tant qu'une carte : n'a pas d'identifiant valide, a
+- `StudentBatchDraft.blockingIssues()` bloque tant qu'une carte : n'a pas d'identifiant valide
+  (fichier illisible sans matricule, ou matricule saisi invalide), a
   un identifiant en double dans le lot, n'a pas été vérifiée, ou est déjà imprimée sans décision
   (`retirer` ou `reimprimer` avec motif non vide). `attenteApprobation` est prévu pour un futur
   circuit d'approbation admin et reste bloquant (et refusé à la validation).

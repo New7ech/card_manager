@@ -220,4 +220,79 @@ void main() {
       );
     });
   });
+
+  group('identifiant automatique (empreinte du fichier)', () {
+    const sha1 =
+        '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08';
+    const sha2 =
+        '60303ae22b998861bce3b28f33eec1be758a213c86c93c076dbe9f558c11c752';
+
+    test('sans saisie, la carte est identifiee par son empreinte', () {
+      final draft = StudentBatchDraft(sourcePaths: ['a.png']);
+      expect(draft.cards.single.identifier, isNull);
+      draft.setFingerprint(0, sha1);
+      final id = draft.cards.single.identifier!;
+      expect(id.type, CardIdType.empreinte);
+      expect(id.key, 'empreinte_9F86D081884C7D659A2FEAA0C55AD015');
+      expect(id.label, 'empreinte 9F86D081');
+      expect(draft.keysToCheck, [id.key]);
+    });
+
+    test('meme fichier, meme empreinte : la reimpression est detectee', () {
+      final first = StudentBatchDraft(sourcePaths: ['a.png'])
+        ..setFingerprint(0, sha1);
+      final later = StudentBatchDraft(sourcePaths: ['copie_de_a.png'])
+        ..setFingerprint(0, sha1);
+      expect(
+        later.cards.single.identifier!.key,
+        first.cards.single.identifier!.key,
+      );
+      later.applyHistory({
+        later.cards.single.identifier!.key: PrintHistoryEntry(
+          printCount: 1,
+          lastPrintedAt: DateTime(2026, 9, 1),
+          lastPrintedByName: 'jean_martin',
+        ),
+      }, DateTime(2026, 10, 5));
+      expect(later.cards.single.historyStatus, HistoryStatus.dejaImprimee);
+      expect(later.canProceed, isFalse);
+    });
+
+    test("un matricule saisi remplace l'empreinte ; l'effacer la retablit", () {
+      final draft = StudentBatchDraft(sourcePaths: ['a.png'])
+        ..setFingerprint(0, sha1);
+      draft.setIdentifier(0, 'ETU-0001');
+      expect(draft.cards.single.identifier!.type, CardIdType.matricule);
+      draft.setIdentifier(0, '');
+      expect(draft.cards.single.identifier!.type, CardIdType.empreinte);
+    });
+
+    test('matricule invalide : bloquant meme avec une empreinte', () {
+      final draft = StudentBatchDraft(sourcePaths: ['a.png'])
+        ..setFingerprint(0, sha1);
+      draft.setIdentifier(0, 'AB');
+      expect(draft.cards.single.identifier, isNull);
+      expect(draft.canProceed, isFalse);
+    });
+
+    test('fichiers differents : empreintes differentes', () {
+      final draft = StudentBatchDraft(sourcePaths: ['a.png', 'b.png'])
+        ..setFingerprint(0, sha1)
+        ..setFingerprint(1, sha2);
+      expect(draft.duplicateIdentifiers, isEmpty);
+      expect(draft.keysToCheck.toSet(), hasLength(2));
+    });
+
+    test("libelle d'une cle : matricule ou empreinte courte", () {
+      expect(CardIdentifier.labelOfKey('matricule_ETU-0001'), 'ETU-0001');
+      expect(
+        CardIdentifier.labelOfKey('empreinte_9F86D081884C7D659A2FEAA0C55AD015'),
+        'empreinte 9F86D081',
+      );
+      expect(
+        CardIdentifier.labelOfKey('matricule_2026%2FETU%2F12'),
+        '2026/ETU/12',
+      );
+    });
+  });
 }

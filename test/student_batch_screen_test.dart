@@ -2,6 +2,8 @@
 // matricules fictifs, sans Firebase).
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
+
 import 'package:card_manager/core/services/auth_service.dart';
 import 'package:card_manager/core/services/batch_service.dart';
 import 'package:card_manager/core/services/database_service.dart';
@@ -177,4 +179,32 @@ void main() {
       expect(find.text('Preparer le PDF'), findsOneWidget);
     },
   );
+
+  testWidgets("sans aucune saisie : le meme fichier est reconnu deja imprime", (
+    tester,
+  ) async {
+    // Empreinte attendue du 2e fichier (identifiant automatique).
+    final bytes = await tester.runAsync(() => files[1].readAsBytes());
+    final key =
+        'empreinte_${sha256.convert(bytes!).toString().toUpperCase().substring(0, 32)}';
+    final history = PrintHistoryService.withReader(
+      (k) async => k == key
+          ? {
+              'printCount': 2,
+              'lastPrintedAt': Timestamp.fromDate(DateTime(2026, 9, 1)),
+              'lastPrintedByName': 'jean_martin',
+            }
+          : null,
+    );
+    await pumpScreen(tester, history);
+    expect(find.textContaining('Identifiant automatique'), findsNWidgets(2));
+
+    await tester.tap(find.text('Verifier'));
+    await tester.pump();
+    await tester.pump();
+
+    expect(find.text('Inedite'), findsOneWidget);
+    expect(find.textContaining('Deja imprimee 2 fois'), findsOneWidget);
+    expect(submitButton(tester).onPressed, isNull, reason: 'decision requise');
+  });
 }
