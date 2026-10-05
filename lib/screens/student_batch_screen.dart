@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
@@ -375,7 +376,44 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
     });
   }
 
+  /// Copie le PDF du lot à l'endroit choisi par l'utilisateur (fenêtre
+  /// « Enregistrer sous » d'Android, ex. Téléchargements). Le PDF généré est
+  /// d'abord dans le dossier privé de l'app, invisible depuis « Fichiers ».
+  /// Retourne l'emplacement choisi, ou `null` (annulation ou échec).
+  Future<String?> _exportPdf() async {
+    final pdf = _pdfFile;
+    if (pdf == null || !pdf.existsSync()) {
+      _showSnackBar(
+        'PDF introuvable sur cet appareil : annulez le lot et recommencez.',
+        isError: true,
+      );
+      return null;
+    }
+    try {
+      final bytes = await pdf.readAsBytes();
+      final target = await FilePicker.platform.saveFile(
+        dialogTitle: 'Enregistrer le PDF du lot',
+        fileName: 'lot_${_batchId!}.pdf',
+        type: FileType.custom,
+        allowedExtensions: ['pdf'],
+        bytes: bytes,
+      );
+      // Sur ordinateur, la fenêtre ne fait que choisir l'emplacement.
+      if (target != null && !(Platform.isAndroid || Platform.isIOS)) {
+        await File(target).writeAsBytes(bytes);
+      }
+      return target;
+    } catch (_) {
+      _showSnackBar("Enregistrement du PDF impossible.", isError: true);
+      return null;
+    }
+  }
+
+  /// « Enregistrer » : le lot ne passe à « enregistré localement » qu'une
+  /// fois le PDF réellement enregistré là où l'utilisateur l'a choisi.
   Future<void> _saveLocally() async {
+    final target = await _exportPdf();
+    if (target == null) return;
     await _runStep('Enregistrement...', () async {
       await _batches.transition(
         _batchId!,
@@ -385,8 +423,15 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
       setState(() => _status = BatchStatus.enregistreLocal);
     });
     if (_status == BatchStatus.enregistreLocal) {
-      _showSnackBar('PDF enregistre : ${_pdfFile?.path ?? ''}');
+      _showSnackBar('PDF enregistre : $target');
     }
+  }
+
+  /// Nouvelle copie du PDF (ex. fichier perdu avant la confirmation) ; ne
+  /// change pas l'état du lot.
+  Future<void> _saveCopy() async {
+    final target = await _exportPdf();
+    if (target != null) _showSnackBar('Copie enregistree : $target');
   }
 
   Future<void> _sendToPrinter() async {
@@ -824,6 +869,8 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
         primary("Envoyer a l'imprimerie", Icons.send, _sendToPrinter),
       ],
       BatchStatus.enregistreLocal || BatchStatus.envoyeImprimerie => [
+        if (_pdfFile != null)
+          secondary('Enregistrer une copie', Icons.save_alt, _saveCopy),
         primary("Confirmer l'impression", Icons.verified, _confirmPrint),
       ],
       BatchStatus.confirmationEnCours => [

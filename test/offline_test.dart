@@ -1,6 +1,7 @@
 // Hors ligne : brouillon local, refus de finalisation sans connexion,
 // resynchronisation sur l'état serveur (fichiers et matricules fictifs).
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:card_manager/core/services/auth_service.dart';
 import 'package:card_manager/core/services/batch_service.dart';
@@ -11,6 +12,7 @@ import 'package:card_manager/core/services/student_batch.dart';
 import 'package:card_manager/core/services/student_draft_store.dart';
 import 'package:card_manager/screens/student_batch_screen.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -21,6 +23,27 @@ final _offlineHistory = PrintHistoryService.withReader(
   (_) async =>
       throw FirebaseException(plugin: 'cloud_firestore', code: 'unavailable'),
 );
+
+/// Fenêtre « Enregistrer sous » simulée : [answer] = emplacement choisi
+/// (`null` = l'utilisateur annule).
+class _FakeSavePicker extends FilePicker {
+  String? answer;
+  List<int>? savedBytes;
+
+  @override
+  Future<String?> saveFile({
+    String? dialogTitle,
+    String? fileName,
+    String? initialDirectory,
+    FileType type = FileType.any,
+    List<String>? allowedExtensions,
+    Uint8List? bytes,
+    bool lockParentWindow = false,
+  }) async {
+    if (answer != null) savedBytes = bytes;
+    return answer;
+  }
+}
 
 /// Stockage des lots entièrement hors ligne.
 BatchService _offlineBatches() =>
@@ -349,6 +372,71 @@ void main() {
       expect(find.textContaining(requestedId), findsOneWidget);
       final after = await memory.load();
       expect(after!.batchId, requestedId);
+    },
+  );
+
+  testWidgets(
+    "Enregistrer : fenetre « Enregistrer sous », etat change seulement si enregistre",
+    (tester) async {
+      final pdf = File('${tempDir.path}/lot_prepare.pdf');
+      await tester.runAsync(() => pdf.writeAsBytes([37, 80, 68, 70, 1, 2, 3]));
+      final draft = StudentBatchDraft(
+        sourcePaths: files.map((f) => f.path).toList(),
+      );
+      await memory.save(
+        draft,
+        batchId: 'lot-1',
+        status: BatchStatus.pdfPrepare,
+        pdfPath: pdf.path,
+      );
+      final saved = await memory.load();
+      final backend = MemoryBatchBackend()
+        ..batches['lot-1'] = {'status': 'pdf_prepare'};
+      final picker = _FakeSavePicker();
+      FilePicker.platform = picker;
+
+      await pump(
+        tester,
+        StudentBatchScreen(
+          saved: saved,
+          historyService: _offlineHistory,
+          batchService: BatchService(backend),
+          draftStore: memory,
+        ),
+      );
+      await settle(tester);
+
+      // L'utilisateur annule la fenêtre : rien ne change.
+      await tapAndSettle(tester, 'Enregistrer');
+      expect(find.textContaining('Etat du lot : PDF prepare'), findsOneWidget);
+      expect(backend.batches['lot-1']!['status'], 'pdf_prepare');
+
+      // Il choisit un dossier : le PDF y est copié, le lot avance. (Sous
+      // Android, c'est le système qui écrit le fichier à partir des octets ;
+      // les tests tournent sur ordinateur, où l'app écrit elle-même.)
+      final target = '${tempDir.path}/Telechargements_lot-1.pdf';
+      picker.answer = target;
+      await tester.tap(find.text('Enregistrer'));
+      // Attend la fin de l'écriture réelle puis la transition (borné).
+      final savedState = find.textContaining(
+        'Etat du lot : Enregistre localement',
+      );
+      for (var i = 0; i < 50 && savedState.evaluate().isEmpty; i++) {
+        await settle(tester);
+      }
+      expect(savedState, findsOneWidget);
+      expect(picker.savedBytes, [37, 80, 68, 70, 1, 2, 3]);
+      expect(await tester.runAsync(() => File(target).readAsBytes()), [
+        37,
+        80,
+        68,
+        70,
+        1,
+        2,
+        3,
+      ]);
+      expect(backend.batches['lot-1']!['status'], 'enregistre_local');
+      expect(find.text('Enregistrer une copie'), findsOneWidget);
     },
   );
 }

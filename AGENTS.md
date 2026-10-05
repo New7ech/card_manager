@@ -213,6 +213,10 @@ donc la lecture d'un document inexistant (`resource == null`), qui ne révèle r
 - Traçabilité du PDF : « Lot <id> - date - opérateur » est enregistré dans les **propriétés** du
   fichier (titre/sujet), jamais imprimé sur la planche ; l'empreinte SHA-256 du PDF est enregistrée
   dans le lot (`pdfSha256`).
+- « Enregistrer » ouvre la fenêtre Android « Enregistrer sous » (`FilePicker.saveFile`) : le PDF,
+  généré dans le dossier privé de l'app (invisible depuis « Fichiers »), est copié à l'endroit
+  choisi (ex. Téléchargements). Le lot ne passe à « enregistré localement » que si la copie a
+  réussi ; « Enregistrer une copie » reste disponible jusqu'à la confirmation.
 - Un lot enregistré/envoyé peut être confirmé (ou repris) plus tard depuis « Mes lots en cours ».
 - « Classer carte de visite » appelle `BatchService.recordDuplication` **avant** de générer le PDF :
   transaction `duplication_events` + `activity_feed` `'Duplication'` (refus hors ligne).
