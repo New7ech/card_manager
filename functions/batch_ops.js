@@ -36,13 +36,24 @@ function statusEntry(status, uid, extra = {}) {
   return { status, at: Timestamp.now(), byUid: uid, ...extra };
 }
 
+// Identifiant de lot proposé par le client (clé d'idempotence).
+const BATCH_ID_RE = /^[A-Za-z0-9]{20}$/;
+
 /**
  * brouillon (local ou serveur) -> contrôlé. Relit l'historique sur le
  * serveur : c'est cette lecture, et non celle du client, qui fait foi.
+ *
+ * Le client fournit l'identifiant du lot dès la première validation : si la
+ * réponse se perd, une nouvelle tentative retrouve le même lot au lieu d'en
+ * créer un second (le lot existant doit alors être en brouillon).
  */
 async function submitBatch(db, callerUid, data) {
   const items = normalizeItems(data?.items);
   const keys = items.filter((i) => i.decision !== 'removed').map((i) => i.key);
+  const requestedId = data?.batchId;
+  if (requestedId !== undefined && requestedId !== null && !BATCH_ID_RE.test(requestedId)) {
+    throw new BatchError('invalid-argument', 'Identifiant de lot invalide.');
+  }
 
   return db.runTransaction(async (tx) => {
     const caller = await readProfile(tx, db, callerUid);
@@ -50,15 +61,14 @@ async function submitBatch(db, callerUid, data) {
       throw new BatchError('permission-denied', "Votre role ne permet pas de classer des cartes d'etudiant.");
     }
 
-    let ref;
+    const ref = requestedId ? db.doc(`batches/${requestedId}`) : db.collection('batches').doc();
     let previous = null;
-    if (data?.batchId) {
-      ref = db.doc(`batches/${data.batchId}`);
+    if (requestedId) {
       const snap = await tx.get(ref);
       previous = snap.exists ? snap.data() : null;
-      assertTransitionAllowed({ batch: previous, actorUid: callerUid, actor: caller, to: STATUS.CONTROLE });
-    } else {
-      ref = db.collection('batches').doc();
+      if (previous) {
+        assertTransitionAllowed({ batch: previous, actorUid: callerUid, actor: caller, to: STATUS.CONTROLE });
+      }
     }
 
     const checked = checkAgainstHistory(items, await readPrintCounts(tx, db, keys));

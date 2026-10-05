@@ -15,6 +15,7 @@ import '../core/services/auth_service.dart';
 import '../core/services/batch_service.dart';
 import '../core/services/database_service.dart';
 import '../core/services/role_policy.dart';
+import '../core/services/student_draft_store.dart';
 import 'admin_screen.dart';
 import 'my_batches_screen.dart';
 import 'role_guard.dart';
@@ -115,14 +116,51 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
   // historique central, décisions de réimpression, PDF).
   Future<void> _handleClasser() async {
     if (!_ensureAllowed(AppAction.classerCarteEtudiant)) return;
+
+    // Brouillon préparé (éventuellement hors ligne) non terminé : reprise.
+    final saved = await StudentDraftStore.instance.load();
+    if (!mounted) return;
+    if (saved != null && saved.sourcePaths.isNotEmpty) {
+      final resume = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Brouillon en cours'),
+          content: Text(
+            'Un lot de ${saved.sourcePaths.length} carte(s) n\'est pas '
+            'termine (etat : ${saved.status.label}). Le reprendre ?'
+            '${saved.batchId == null ? '' : '\n\nSi vous commencez un nouveau lot, celui-ci reste '
+                      'consultable dans « Mes lots en cours ».'}',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Nouveau lot'),
+            ),
+            ElevatedButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Reprendre'),
+            ),
+          ],
+        ),
+      );
+      if (resume == null || !mounted) return;
+      if (resume) {
+        await _openStudentBatch(StudentBatchScreen(saved: saved));
+        return;
+      }
+      await StudentDraftStore.instance.clear();
+    }
+
     final files = await _pickImages();
     if (files == null || !mounted) return;
-    await Navigator.of(context).push(
+    await _openStudentBatch(StudentBatchScreen(files: files));
+  }
+
+  Future<void> _openStudentBatch(StudentBatchScreen screen) {
+    return Navigator.of(context).push(
       MaterialPageRoute(
-        builder: (_) => RoleGuard(
-          action: AppAction.classerCarteEtudiant,
-          child: StudentBatchScreen(files: files),
-        ),
+        builder: (_) =>
+            RoleGuard(action: AppAction.classerCarteEtudiant, child: screen),
       ),
     );
   }

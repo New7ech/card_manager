@@ -52,6 +52,7 @@ lib/
 │   ├── card_identifier.dart     # CardIdentifier — matricule/QR/code-barres normalisé, clé cards/{key}
 │   ├── print_history_service.dart # PrintHistoryService — lecture de cards/{key} SUR LE SERVEUR uniquement
 │   ├── student_batch.dart       # StudentBatchDraft — brouillon de lot, décisions, blocages (Dart pur)
+│   ├── student_draft_store.dart # StudentDraftStore — brouillon local (reprise après fermeture / hors ligne)
 │   ├── batch_state.dart         # BatchStatus / BatchStateMachine — miroir de functions/batch_state.js
 │   ├── batch_service.dart       # BatchService.instance — transitions de lot via Cloud Functions
 │   ├── database_service.dart    # DatabaseService.instance — logs/stats JSON locaux, ActivityLog
@@ -180,8 +181,26 @@ interdisent toute écriture client sur `batches`, `print_events`, `duplication_e
   `reason`, `printIndex`, `operatorUid`/`operatorName`, `confirmedByUid`, `createdAt` serveur) :
   journal en ajout seul, non modifiable par aucun client.
 - Le PDF porte dans l'espace entre les colonnes la mention « Lot <id> · date · opérateur · page ».
-- Hors ligne, chaque étape échoue avec « Connexion requise » et le lot reste dans son dernier état
-  serveur. Un lot enregistré/envoyé peut être confirmé plus tard depuis « Mes lots en cours ».
+- Un lot enregistré/envoyé peut être confirmé plus tard depuis « Mes lots en cours ».
+
+## 📴 Hors ligne
+
+- **Permis hors ligne** : importer les images, saisir/corriger les identifiants, retirer des cartes.
+  Le brouillon est sauvegardé localement à chaque modification (`StudentDraftStore`, fichier
+  `brouillon_lot_etudiant.json` dans le dossier de l'application, écritures sérialisées) et
+  proposé à la reprise depuis « Classer carte d'étudiant ». Il ne contient ni historique ni
+  décision de réimpression : à la reprise, tout est à revérifier en ligne. Il est effacé quand le
+  lot est confirmé ou annulé.
+- **Exige une connexion** : vérification de l'historique (`Source.server`), validation
+  (`submitBatch`), toutes les transitions et la confirmation (Cloud Functions). Hors ligne, chaque
+  étape échoue avec « Connexion requise » ; aucune carte n'est jamais déclarée inédite à partir
+  d'un historique local ou du cache Firestore.
+- **Coupure en cours de finalisation** : l'écran n'avance qu'après la réponse du serveur. Après un
+  échec, il relit l'état du lot sur le serveur (`BatchService.fetchServerStatus`) : si la
+  transition avait été appliquée mais la réponse perdue, l'écran s'aligne sur l'état serveur.
+- Idempotence de la première validation : l'app génère l'identifiant du lot (20 caractères) et le
+  transmet à `submitBatch`, qui crée le lot sous cet identifiant ; une nouvelle tentative ou une
+  resynchronisation retrouve le même lot au lieu d'en créer un second.
 - Les décisions `pending_approval` sont refusées tant qu'aucun circuit d'approbation n'est activé.
 - « Classer carte de visite » appelle `recordDuplication` **avant** de générer le PDF
   (`duplication_events`, `stats.duplication`, `activity_feed` écrits par le serveur).

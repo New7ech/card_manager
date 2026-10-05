@@ -12,6 +12,8 @@ import 'package:cloud_functions/cloud_functions.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'helpers/memory_draft_store.dart';
+
 void main() {
   late Directory tempDir;
   late List<File> files;
@@ -62,6 +64,7 @@ void main() {
             files: files,
             historyService: history,
             batchService: batches,
+            draftStore: MemoryDraftStore(),
           ),
         ),
       );

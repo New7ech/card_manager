@@ -156,3 +156,27 @@ test('duplication : imprimerie tracee, user refuse', async () => {
     (e) => e.code === 'invalid-argument',
   );
 });
+
+test('identifiant de lot fourni par le client : une seule creation malgre les tentatives', async () => {
+  const batchId = 'AbCdEfGhIjKlMnOpQrSt';
+  const items = [item('ETU-0500')];
+  await ops.submitBatch(db, 'u1', { batchId, items });
+  // Réponse perdue : la nouvelle tentative retrouve le lot déjà contrôlé.
+  await assert.rejects(
+    ops.submitBatch(db, 'u1', { batchId, items }),
+    (e) => e.code === 'failed-precondition',
+  );
+  const lots = await db.collection('batches').where('ownerUid', '==', 'u1').get();
+  assert.equal(lots.size, 1);
+  assert.equal(lots.docs[0].id, batchId);
+
+  // Le lot d'un autre opérateur ne peut pas être repris avec son identifiant.
+  await assert.rejects(
+    ops.submitBatch(db, 'u2', { batchId, items }),
+    (e) => e.code === 'permission-denied',
+  );
+  await assert.rejects(
+    ops.submitBatch(db, 'u1', { batchId: '../users/u1', items }),
+    (e) => e.code === 'invalid-argument',
+  );
+});

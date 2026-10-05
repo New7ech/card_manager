@@ -15,13 +15,18 @@ import '../core/services/pdf_service.dart';
 import '../core/services/print_history_service.dart';
 import '../core/services/role_policy.dart';
 import '../core/services/student_batch.dart';
+import '../core/services/student_draft_store.dart';
 
 /// « Classer carte d'étudiant » : identification de chaque carte, lecture de
 /// l'historique central sur le serveur, décisions de réimpression, puis cycle
 /// de vie du lot (contrôlé -> PDF préparé -> enregistré / envoyé ->
 /// impression confirmée), chaque étape étant validée par le serveur.
 class StudentBatchScreen extends StatefulWidget {
+  /// Nouvelles images importées (nouveau lot).
   final List<File> files;
+
+  /// Brouillon sauvegardé à reprendre (à la place de [files]).
+  final SavedStudentDraft? saved;
 
   /// Injectable pour les tests ; par défaut, lecture Firestore côté serveur.
   final PrintHistoryService? historyService;
@@ -29,11 +34,16 @@ class StudentBatchScreen extends StatefulWidget {
   /// Injectable pour les tests ; par défaut, Cloud Functions.
   final BatchService? batchService;
 
+  /// Injectable pour les tests ; par défaut, dossier de l'application.
+  final StudentDraftStore? draftStore;
+
   const StudentBatchScreen({
     super.key,
-    required this.files,
+    this.files = const [],
+    this.saved,
     this.historyService,
     this.batchService,
+    this.draftStore,
   });
 
   @override
@@ -48,12 +58,19 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
   // État du lot tel que confirmé par le serveur (brouillon = local).
   String? _batchId;
   BatchStatus _status = BatchStatus.brouillon;
+
+  // Identifiant proposé au serveur dès la première validation : si la
+  // réponse se perd, la resynchronisation retrouve le lot créé.
+  String _requestedBatchId = newBatchId();
   File? _pdfFile;
 
   PrintHistoryService get _history =>
       widget.historyService ?? PrintHistoryService.instance;
 
   BatchService get _batches => widget.batchService ?? BatchService.instance;
+
+  StudentDraftStore get _store =>
+      widget.draftStore ?? StudentDraftStore.instance;
 
   bool get _isEditable => _status == BatchStatus.brouillon;
 
@@ -64,6 +81,11 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
   }
 
   Future<void> _prepareDraft() async {
+    final saved = widget.saved;
+    if (saved != null) {
+      await _resumeDraft(saved);
+      return;
+    }
     try {
       final result = await HashService.processDuplicates(widget.files);
       if (!mounted) return;
@@ -83,6 +105,64 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
         _isBusy = false;
       });
     }
+    _persist();
+  }
+
+  // ── Hors ligne : brouillon local et resynchronisation ───────────────────
+
+  /// Reprend un brouillon sauvegardé : identifiants restaurés, historique à
+  /// revérifier en ligne, état du lot relu sur le serveur s'il existe.
+  Future<void> _resumeDraft(SavedStudentDraft saved) async {
+    setState(() {
+      _draft = saved.toDraft();
+      _batchId = saved.batchId;
+      _requestedBatchId = saved.pendingBatchId;
+      _status = saved.status;
+      final pdf = saved.pdfPath;
+      _pdfFile = pdf != null && File(pdf).existsSync() ? File(pdf) : null;
+      _isBusy = false;
+    });
+    if (saved.missingFiles > 0) {
+      _showSnackBar(
+        '${saved.missingFiles} image(s) introuvable(s) ont ete retiree(s) '
+        'du brouillon.',
+        isError: true,
+      );
+    }
+    await _resyncWithServer();
+  }
+
+  /// Sauvegarde locale du brouillon (aucune donnée envoyée). Effacée quand
+  /// le lot est terminé.
+  void _persist() {
+    final draft = _draft;
+    if (draft == null) return;
+    final Future<void> operation = _status.isTerminal
+        ? _store.clear()
+        : _store.save(
+            draft,
+            batchId: _batchId,
+            pendingBatchId: _requestedBatchId,
+            status: _status,
+            pdfPath: _pdfFile?.path,
+          );
+    operation.catchError((_) {});
+  }
+
+  /// Après un échec (coupure réseau, refus), relit l'état du lot sur le
+  /// serveur : si la réponse a été perdue alors que le serveur avait appliqué
+  /// la transition, l'écran s'aligne sur l'état serveur réel.
+  Future<void> _resyncWithServer() async {
+    final batchId = _batchId ?? _requestedBatchId;
+    final serverStatus = await _batches.fetchServerStatus(batchId);
+    if (!mounted || serverStatus == null) return;
+    if (serverStatus == _status && _batchId != null) return;
+    setState(() {
+      _batchId = batchId;
+      _status = serverStatus;
+    });
+    _persist();
+    _showSnackBar('Etat du lot selon le serveur : ${serverStatus.label}.');
   }
 
   void _setBusy(bool value, [String message = '']) {
@@ -181,6 +261,7 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
       return;
     }
     setState(() {});
+    _persist();
   }
 
   void _setDecision(int index, CardDecision decision) {
@@ -190,6 +271,7 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
       return;
     }
     setState(() {});
+    _persist();
   }
 
   // ── Cycle de vie du lot ─────────────────────────────────────────────────
@@ -200,12 +282,14 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
     _setBusy(true, message);
     try {
       await step();
+      _persist();
       return true;
     } on BatchException catch (e) {
       if (e.conflicts.isNotEmpty) {
         setState(() => _draft!.invalidateHistory(e.conflicts));
       }
       _showSnackBar(e.message, isError: true);
+      await _resyncWithServer();
       return false;
     } on AccessDeniedException catch (e) {
       _showSnackBar(e.message, isError: true);
@@ -218,7 +302,10 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
   Future<void> _submit() async {
     final draft = _draft!;
     await _runStep('Validation du lot par le serveur...', () async {
-      final batchId = await _batches.submit(draft, batchId: _batchId);
+      final batchId = await _batches.submit(
+        draft,
+        batchId: _batchId ?? _requestedBatchId,
+      );
       setState(() {
         _batchId = batchId;
         _status = BatchStatus.controle;
@@ -335,6 +422,7 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
         _status = BatchStatus.brouillon;
         draft.invalidateHistory(confirmed.conflicts);
       });
+      _persist();
       _showSnackBar(
         "Carte(s) imprimee(s) entre-temps par un autre lot : "
         "${confirmed.conflicts.join(', ')}. Verifiez l'historique a nouveau.",
@@ -397,6 +485,7 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
     if (reason == null) return;
     if (_batchId == null) {
       // Brouillon jamais envoyé au serveur : rien à tracer.
+      await _store.clear();
       if (mounted) Navigator.of(context).pop();
       return;
     }
@@ -506,8 +595,10 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
                         border: const OutlineInputBorder(),
                         isDense: true,
                       ),
-                      onChanged: (value) =>
-                          setState(() => draft.setIdentifier(index, value)),
+                      onChanged: (value) {
+                        setState(() => draft.setIdentifier(index, value));
+                        _persist();
+                      },
                     ),
                   ),
                 ],

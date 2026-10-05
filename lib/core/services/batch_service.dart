@@ -1,3 +1,4 @@
+import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:cloud_functions/cloud_functions.dart';
 
 import 'auth_service.dart';
@@ -25,6 +26,9 @@ typedef BatchCaller =
       Map<String, dynamic> data,
     );
 
+/// Lecture de l'état d'un lot sur le serveur (jamais dans le cache local).
+typedef BatchStatusReader = Future<String?> Function(String batchId);
+
 /// Résultat d'une confirmation d'impression.
 class ConfirmResult {
   final bool ok;
@@ -44,14 +48,39 @@ class ConfirmResult {
 /// vérifie la transition et le rôle pour l'interface, le serveur fait foi.
 /// Hors ligne, l'appel échoue et le lot reste dans son dernier état serveur.
 class BatchService {
-  static final BatchService instance = BatchService._internal(_callFunction);
+  static final BatchService instance = BatchService._internal(
+    _callFunction,
+    _readStatusFromServer,
+  );
 
-  /// Pour les tests : service branché sur un appelant simulé.
-  BatchService.withCaller(this._call);
+  /// Pour les tests : service branché sur un appelant (et un lecteur
+  /// d'état) simulés.
+  BatchService.withCaller(this._call, {BatchStatusReader? statusReader})
+    : _readStatus = statusReader ?? ((_) async => null);
 
-  BatchService._internal(this._call);
+  BatchService._internal(this._call, this._readStatus);
 
   final BatchCaller _call;
+  final BatchStatusReader _readStatus;
+
+  static Future<String?> _readStatusFromServer(String batchId) async {
+    final snapshot = await FirebaseFirestore.instance
+        .collection('batches')
+        .doc(batchId)
+        .get(const GetOptions(source: Source.server));
+    return snapshot.data()?['status'] as String?;
+  }
+
+  /// État du lot selon le serveur, ou `null` si injoignable. Sert à se
+  /// resynchroniser quand une réponse a été perdue (coupure réseau après
+  /// que le serveur a appliqué la transition).
+  Future<BatchStatus?> fetchServerStatus(String batchId) async {
+    try {
+      return BatchStatus.tryParse(await _readStatus(batchId));
+    } catch (_) {
+      return null;
+    }
+  }
 
   static Future<Map<String, dynamic>> _callFunction(
     String name,
