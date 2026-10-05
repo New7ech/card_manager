@@ -1,7 +1,6 @@
 // Politique des rôles : source unique des droits côté client.
-// Les règles Firestore (firestore.rules) et les Cloud Functions (functions/)
-// appliquent la même matrice côté serveur ; toute modification doit être
-// reportée aux trois endroits.
+// Les règles Firestore (firestore.rules) appliquent la même matrice ;
+// toute modification doit être reportée aux deux endroits.
 
 /// Rôles reconnus. Toute autre valeur (absente, vide, inconnue) = aucun accès.
 enum AppRole {
@@ -84,10 +83,11 @@ class RolePolicy {
     }
   }
 
-  /// Vérifie un changement de rôle avant l'appel serveur.
+  /// Vérifie un changement de rôle avant l'écriture.
   /// Retourne un message d'erreur, ou `null` si la demande est recevable.
-  /// Le serveur (Cloud Function `setUserRole`) refait toutes ces vérifications
-  /// en transaction : ce contrôle client n'est qu'un confort d'interface.
+  /// La transaction de AuthService.changeUserRole et les règles Firestore
+  /// refont ces vérifications : ce contrôle client n'est qu'un confort
+  /// d'interface.
   static String? validateRoleChange({
     required String? actorRole,
     required String actorUid,

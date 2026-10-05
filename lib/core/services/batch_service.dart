@@ -1,125 +1,71 @@
+import 'dart:async';
+
 import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:cloud_functions/cloud_functions.dart';
 
 import 'auth_service.dart';
+import 'batch_backend.dart';
 import 'batch_state.dart';
 import 'role_policy.dart';
 import 'student_batch.dart';
+import 'student_draft_store.dart';
 
-/// Erreur métier renvoyée par une opération de lot (message affichable).
-class BatchException implements Exception {
-  final String message;
-
-  /// Identifiants des cartes en conflit avec l'historique, le cas échéant.
-  final List<String> conflicts;
-
-  const BatchException(this.message, {this.conflicts = const []});
-
-  @override
-  String toString() => message;
-}
-
-/// Appel d'une Cloud Function : nom + données -> réponse.
-typedef BatchCaller =
-    Future<Map<String, dynamic>> Function(
-      String name,
-      Map<String, dynamic> data,
-    );
-
-/// Lecture de l'état d'un lot sur le serveur (jamais dans le cache local).
-typedef BatchStatusReader = Future<String?> Function(String batchId);
+export 'batch_backend.dart' show BatchException;
 
 /// Résultat d'une confirmation d'impression.
 class ConfirmResult {
+  /// Toutes les cartes du lot sont confirmées.
   final bool ok;
   final int printed;
   final int reprints;
+
+  /// Cartes imprimées entre-temps par un autre lot, sans motif.
   final List<String> conflicts;
+
+  /// État du lot après l'opération.
+  final BatchStatus status;
 
   const ConfirmResult({
     required this.ok,
+    required this.status,
     this.printed = 0,
     this.reprints = 0,
     this.conflicts = const [],
   });
 }
 
-/// Toutes les transitions de lot passent par les Cloud Functions : le client
-/// vérifie la transition et le rôle pour l'interface, le serveur fait foi.
-/// Hors ligne, l'appel échoue et le lot reste dans son dernier état serveur.
+/// Toutes les opérations de lot. Le client vérifie la transition et le rôle
+/// pour l'interface ; les règles Firestore font foi. Hors ligne, chaque
+/// opération échoue et le lot reste dans son dernier état serveur.
 class BatchService {
-  static final BatchService instance = BatchService._internal(
-    _callFunction,
-    _readStatusFromServer,
-  );
+  static final BatchService instance = BatchService(FirestoreBatchBackend());
 
-  /// Pour les tests : service branché sur un appelant (et un lecteur
-  /// d'état) simulés.
-  BatchService.withCaller(this._call, {BatchStatusReader? statusReader})
-    : _readStatus = statusReader ?? ((_) async => null);
+  /// [backend] injectable pour les tests.
+  BatchService(this._backend);
 
-  BatchService._internal(this._call, this._readStatus);
+  final BatchBackend _backend;
 
-  final BatchCaller _call;
-  final BatchStatusReader _readStatus;
+  static const _offlineMessage =
+      'Connexion requise : le lot reste dans son dernier etat enregistre sur le serveur.';
 
-  static Future<String?> _readStatusFromServer(String batchId) async {
-    final snapshot = await FirebaseFirestore.instance
-        .collection('batches')
-        .doc(batchId)
-        .get(const GetOptions(source: Source.server));
-    return snapshot.data()?['status'] as String?;
-  }
-
-  /// État du lot selon le serveur, ou `null` si injoignable. Sert à se
-  /// resynchroniser quand une réponse a été perdue (coupure réseau après
-  /// que le serveur a appliqué la transition).
-  Future<BatchStatus?> fetchServerStatus(String batchId) async {
+  Future<T> _guard<T>(Future<T> Function() operation) async {
     try {
-      return BatchStatus.tryParse(await _readStatus(batchId));
-    } catch (_) {
-      return null;
-    }
-  }
-
-  static Future<Map<String, dynamic>> _callFunction(
-    String name,
-    Map<String, dynamic> data,
-  ) async {
-    final result = await FirebaseFunctions.instance
-        .httpsCallable(name)
-        .call<Map<String, dynamic>>(data);
-    return Map<String, dynamic>.from(result.data);
-  }
-
-  Future<Map<String, dynamic>> _invoke(
-    String name,
-    Map<String, dynamic> data,
-  ) async {
-    try {
-      return await _call(name, data);
-    } on FirebaseFunctionsException catch (e) {
-      final details = e.details;
-      final conflicts = details is Map && details['conflicts'] is List
-          ? List<String>.from(details['conflicts'] as List)
-          : const <String>[];
-      throw BatchException(
-        _isOffline(e.code)
-            ? 'Connexion requise : le lot reste dans son dernier etat enregistre sur le serveur.'
-            : (e.message ?? 'Operation impossible.'),
-        conflicts: conflicts,
-      );
+      return await operation();
     } on BatchException {
       rethrow;
+    } on FirebaseException catch (e) {
+      if (e.code == 'permission-denied') {
+        throw const BatchException(
+          'Operation refusee par les regles de securite '
+          '(role, etat du lot ou historique modifie).',
+        );
+      }
+      throw const BatchException(_offlineMessage);
+    } on TimeoutException {
+      throw const BatchException(_offlineMessage);
     } catch (_) {
-      throw const BatchException(
-        'Connexion requise : le lot reste dans son dernier etat enregistre sur le serveur.',
-      );
+      throw const BatchException(_offlineMessage);
     }
   }
-
-  static bool _isOffline(String code) =>
-      code == 'unavailable' || code == 'deadline-exceeded';
 
   void _requireTransition(BatchStatus from, BatchStatus to) {
     AuthService.instance.requirePermission(AppAction.classerCarteEtudiant);
@@ -130,6 +76,11 @@ class BatchService {
     }
   }
 
+  ({String uid, String username}) _me() {
+    final user = AuthService.instance.currentUser!;
+    return (uid: user.id, username: user.username);
+  }
+
   static String decisionValue(CardDecision decision) => switch (decision) {
     CardDecision.aucune => 'new',
     CardDecision.retirer => 'removed',
@@ -137,31 +88,66 @@ class BatchService {
     CardDecision.attenteApprobation => 'pending_approval',
   };
 
-  /// brouillon -> contrôlé. Le serveur relit l'historique et refuse si une
-  /// carte déjà imprimée n'a pas de décision. Retourne l'identifiant du lot.
+  /// Contenu du lot enregistré à la validation (identique aux attentes de
+  /// validBatchContent dans firestore.rules).
+  static Map<String, dynamic> batchContent(StudentBatchDraft draft) {
+    final identified = draft.cards.where((c) => c.identifier != null).toList();
+    final toPrint = identified.where((c) => !c.isRemoved).toList();
+    final reasons = {
+      for (final c in toPrint)
+        if (c.decision == CardDecision.reimprimer) c.identifier!.key: c.reason,
+    };
+    return {
+      'items': [
+        for (final c in identified)
+          {
+            'key': c.identifier!.key,
+            'idType': c.identifier!.type.value,
+            'value': c.identifier!.value,
+            'decision': decisionValue(c.decision),
+            'reason': c.reason,
+            'printCountAtCheck': c.history?.printCount ?? 0,
+          },
+      ],
+      'itemKeys': [for (final c in toPrint) c.identifier!.key],
+      'reasons': reasons,
+      'cardCount': toPrint.length,
+      'reprintCount': reasons.length,
+      'removedCount': identified.length - toPrint.length,
+    };
+  }
+
+  /// État du lot selon le serveur, ou `null` si injoignable (sert à se
+  /// resynchroniser après une réponse perdue).
+  Future<BatchStatus?> fetchServerStatus(String batchId) async {
+    try {
+      return BatchStatus.tryParse(await _backend.readStatus(batchId));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// brouillon -> contrôlé. Retourne l'identifiant du lot (proposé par
+  /// l'app : une nouvelle tentative retrouve le même lot).
   Future<String> submit(StudentBatchDraft draft, {String? batchId}) async {
     _requireTransition(BatchStatus.brouillon, BatchStatus.controle);
     if (!draft.canProceed) {
       throw BatchException(draft.blockingIssues().first);
     }
-    final response = await _invoke('submitBatch', {
-      'batchId': ?batchId,
-      'items': [
-        for (final card in draft.cards)
-          if (card.identifier != null)
-            {
-              'idType': card.identifier!.type.value,
-              'value': card.identifier!.value,
-              'decision': decisionValue(card.decision),
-              'reason': card.reason,
-            },
-      ],
-    });
-    return response['batchId'] as String;
+    final id = batchId ?? newBatchId();
+    final me = _me();
+    await _guard(
+      () => _backend.submit(
+        batchId: id,
+        ownerUid: me.uid,
+        ownerName: me.username,
+        content: batchContent(draft),
+      ),
+    );
+    return id;
   }
 
-  /// Transitions hors confirmation (retour en brouillon, PDF préparé,
-  /// enregistré, envoyé à l'imprimerie, annulé).
+  /// Transitions hors confirmation.
   Future<void> transition(
     String batchId,
     BatchStatus from,
@@ -169,59 +155,150 @@ class BatchService {
     String? pdfSha256,
     String? reason,
   }) async {
-    if (to == BatchStatus.impressionConfirmee) {
-      throw const BatchException('Utilisez la confirmation d\'impression.');
+    if (to == BatchStatus.impressionConfirmee ||
+        to == BatchStatus.confirmationEnCours) {
+      throw const BatchException("Utilisez la confirmation d'impression.");
     }
-    _requireTransition(from, to);
-    await _invoke('transitionBatch', {
-      'batchId': batchId,
-      'to': to.value,
-      'pdfSha256': ?pdfSha256,
-      'reason': ?reason,
-    });
-  }
-
-  /// Confirmation d'impression atomique : c'est seulement ici que les cartes
-  /// sont marquées imprimées. En cas de conflit (carte imprimée entre-temps
-  /// par un autre lot), le lot revient en brouillon.
-  Future<ConfirmResult> confirm(String batchId, BatchStatus from) async {
-    _requireTransition(from, BatchStatus.impressionConfirmee);
-    final response = await _invoke('confirmBatch', {'batchId': batchId});
-    return ConfirmResult(
-      ok: response['ok'] == true,
-      printed: (response['printed'] as num?)?.toInt() ?? 0,
-      reprints: (response['reprints'] as num?)?.toInt() ?? 0,
-      conflicts: List<String>.from(response['conflicts'] as List? ?? const []),
+    if (to == BatchStatus.annule) {
+      // Le propriétaire ou un admin peut annuler.
+      if (!RolePolicy.can(
+        AuthService.instance.currentUser?.role,
+        AppAction.administration,
+      )) {
+        AuthService.instance.requirePermission(AppAction.classerCarteEtudiant);
+      }
+      if (!BatchStateMachine.canTransition(from, to)) {
+        throw BatchException(
+          'Transition refusee : ${from.label} -> ${to.label}.',
+        );
+      }
+    } else {
+      _requireTransition(from, to);
+    }
+    await _guard(
+      () => _backend.setStatus(
+        batchId,
+        from: from,
+        to: to,
+        extra: {
+          'pdfSha256': ?pdfSha256,
+          if (to == BatchStatus.annule) 'cancelReason': (reason ?? '').trim(),
+        },
+      ),
     );
   }
 
-  /// Rapport (« Envoyer le rapport ») : envoyé par le serveur aux
-  /// destinataires autorisés. Idempotent : un nouvel appel ne renvoie qu'aux
-  /// destinataires en échec. Retourne un message affichable.
-  Future<String> sendReport(String batchId, {String kind = 'final'}) async {
-    if (kind == 'audit') {
-      AuthService.instance.requirePermission(AppAction.administration);
-    } else {
+  /// Confirmation d'impression, par paquets. C'est seulement ici que les
+  /// cartes sont marquées imprimées. Si une carte a été imprimée entre-temps
+  /// par un autre lot :
+  /// - avant toute confirmation, le lot revient en brouillon (à revérifier) ;
+  /// - en cours de confirmation, un motif est demandé pour cette carte
+  ///   ([resolveConflicts]) puis la confirmation reprend.
+  Future<ConfirmResult> confirm(String batchId, BatchStatus from) async {
+    if (!RolePolicy.can(
+      AuthService.instance.currentUser?.role,
+      AppAction.administration,
+    )) {
       AuthService.instance.requirePermission(AppAction.classerCarteEtudiant);
     }
-    final response = await _invoke('sendReport', {
-      'batchId': batchId,
-      'kind': kind,
-    });
-    return switch (response['status']) {
-      'sent' => 'Rapport envoye.',
-      'already_sent' => 'Rapport deja envoye : aucun doublon.',
-      'in_progress' => 'Envoi deja en cours.',
-      _ =>
-        "Echec de l'envoi du rapport : il est journalise et visible des "
-            'administrateurs.',
-    };
+    if (!BatchStateMachine.canConfirm(from)) {
+      throw BatchException('Confirmation impossible depuis « ${from.label} ».');
+    }
+    final me = _me();
+    var printed = 0;
+    var reprints = 0;
+    while (true) {
+      final outcome = await _guard(
+        () => _backend.confirmChunk(batchId, actorUid: me.uid),
+      );
+      if (outcome.conflicts.isNotEmpty) {
+        if (outcome.confirmedBefore == 0) {
+          await _guard(
+            () => _backend.setStatus(
+              batchId,
+              from: outcome.statusBefore,
+              to: BatchStatus.brouillon,
+            ),
+          );
+          return ConfirmResult(
+            ok: false,
+            status: BatchStatus.brouillon,
+            conflicts: outcome.conflicts,
+            printed: printed,
+            reprints: reprints,
+          );
+        }
+        return ConfirmResult(
+          ok: false,
+          status: BatchStatus.confirmationEnCours,
+          conflicts: outcome.conflicts,
+          printed: printed,
+          reprints: reprints,
+        );
+      }
+      printed += outcome.printed;
+      reprints += outcome.reprints;
+      if (outcome.complete) {
+        // Flux d'activité : non bloquant (mis en file s'il le faut).
+        unawaited(
+          _backend
+              .logImpression(
+                batchId: batchId,
+                count: outcome.cardCount,
+                uid: me.uid,
+                username: me.username,
+              )
+              .catchError((_) {}),
+        );
+        return ConfirmResult(
+          ok: true,
+          status: BatchStatus.impressionConfirmee,
+          printed: printed,
+          reprints: reprints,
+        );
+      }
+    }
   }
 
-  /// « Classer carte de visite » : trace la duplication sur le serveur avant
-  /// de générer le PDF. Hors ligne : refus.
+  /// Motifs pour les cartes imprimées entre-temps (clé de carte -> motif).
+  /// Un motif ne peut qu'être ajouté, jamais modifié (règles Firestore).
+  Future<void> resolveConflicts(
+    String batchId,
+    Map<String, String> reasonsByKey,
+  ) async {
+    AuthService.instance.requirePermission(AppAction.classerCarteEtudiant);
+    if (reasonsByKey.values.any((r) => r.trim().isEmpty)) {
+      throw const BatchException('Le motif de reimpression est obligatoire.');
+    }
+    await _guard(() => _backend.addReasons(batchId, reasonsByKey));
+  }
+
+  /// « Envoyer le rapport » : publie le rapport final aux administrateurs,
+  /// une seule fois (identifiant fixe). Retourne un message affichable.
+  Future<String> sendReport(String batchId) async {
+    AuthService.instance.requirePermission(AppAction.classerCarteEtudiant);
+    final created = await _guard(
+      () => _backend.publishFinalReport(batchId, actorUid: _me().uid),
+    );
+    return created
+        ? 'Rapport transmis aux administrateurs.'
+        : 'Rapport deja transmis : aucun doublon.';
+  }
+
+  /// « Classer carte de visite » : trace la duplication avant de générer le
+  /// PDF. Hors ligne : refus.
   Future<void> recordDuplication(int copies) async {
     AuthService.instance.requirePermission(AppAction.classerCarteVisite);
-    await _invoke('recordDuplication', {'copies': copies});
+    if (copies < 1 || copies > 30) {
+      throw const BatchException('Nombre de copies invalide (1 a 30).');
+    }
+    final me = _me();
+    await _guard(
+      () => _backend.recordDuplication(
+        copies: copies,
+        uid: me.uid,
+        username: me.username,
+      ),
+    );
   }
 }

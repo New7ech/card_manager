@@ -26,25 +26,9 @@
     "rules": "firestore.rules",
     "indexes": "firestore.indexes.json"
   },
-  "functions": [
-    {
-      "source": "functions",
-      "codebase": "default",
-      "ignore": [
-        "scripts",
-        "node_modules",
-        ".git",
-        "test",
-        "*.log"
-      ]
-    }
-  ],
   "emulators": {
     "firestore": {
       "port": 8080
-    },
-    "functions": {
-      "port": 5001
     },
     "ui": {
       "enabled": false

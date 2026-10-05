@@ -8,10 +8,10 @@ import 'package:card_manager/core/services/database_service.dart';
 import 'package:card_manager/core/services/print_history_service.dart';
 import 'package:card_manager/screens/student_batch_screen.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:cloud_functions/cloud_functions.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'helpers/memory_batch_backend.dart';
 import 'helpers/memory_draft_store.dart';
 
 void main() {
@@ -153,17 +153,8 @@ void main() {
     'validation : le lot passe en controle ; hors ligne il reste brouillon',
     (tester) async {
       final history = PrintHistoryService.withReader((_) async => null);
-      var online = false;
-      final batches = BatchService.withCaller((name, data) async {
-        if (!online) {
-          throw FirebaseFunctionsException(
-            code: 'unavailable',
-            message: 'offline',
-          );
-        }
-        return {'batchId': 'lot-fictif-1', 'status': 'controle'};
-      });
-      await pumpScreen(tester, history, batches: batches);
+      final backend = MemoryBatchBackend()..offline = true;
+      await pumpScreen(tester, history, batches: BatchService(backend));
       await enterMatricules(tester);
       await tester.tap(find.text('Verifier'));
       await tester.pump();
@@ -175,12 +166,14 @@ void main() {
       expect(find.textContaining('Connexion requise'), findsOneWidget);
       expect(find.textContaining('Etat du lot : Brouillon'), findsOneWidget);
 
-      online = true;
+      expect(backend.batches, isEmpty);
+
+      backend.offline = false;
       await tester.tap(find.text('Valider le lot'));
       await tester.pump();
       await tester.pump();
       expect(find.textContaining('Etat du lot : Controle'), findsOneWidget);
-      expect(find.textContaining('lot-fictif-1'), findsOneWidget);
+      expect(find.textContaining(backend.batches.keys.single), findsOneWidget);
       expect(find.text('Preparer le PDF'), findsOneWidget);
     },
   );

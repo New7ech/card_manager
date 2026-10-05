@@ -11,10 +11,10 @@ import 'package:card_manager/core/services/student_batch.dart';
 import 'package:card_manager/core/services/student_draft_store.dart';
 import 'package:card_manager/screens/student_batch_screen.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:cloud_functions/cloud_functions.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'helpers/memory_batch_backend.dart';
 import 'helpers/memory_draft_store.dart';
 
 final _offlineHistory = PrintHistoryService.withReader(
@@ -22,8 +22,9 @@ final _offlineHistory = PrintHistoryService.withReader(
       throw FirebaseException(plugin: 'cloud_firestore', code: 'unavailable'),
 );
 
-Never _offlineCall(String name, Map<String, dynamic> data) =>
-    throw FirebaseFunctionsException(code: 'unavailable', message: 'offline');
+/// Stockage des lots entièrement hors ligne.
+BatchService _offlineBatches() =>
+    BatchService(MemoryBatchBackend()..offline = true);
 
 void main() {
   late Directory tempDir;
@@ -149,7 +150,7 @@ void main() {
       StudentBatchScreen(
         files: files,
         historyService: _offlineHistory,
-        batchService: BatchService.withCaller(_offlineCall),
+        batchService: _offlineBatches(),
         draftStore: memory,
       ),
     );
@@ -194,9 +195,10 @@ void main() {
       StudentBatchScreen(
         saved: saved,
         historyService: _offlineHistory,
-        batchService: BatchService.withCaller(
-          _offlineCall,
-          statusReader: (_) async => 'envoye_imprimerie',
+        // En ligne : le serveur indique que le lot a été envoyé entre-temps.
+        batchService: BatchService(
+          MemoryBatchBackend()
+            ..batches['lot-1'] = {'status': 'envoye_imprimerie'},
         ),
         draftStore: memory,
       ),
@@ -229,11 +231,8 @@ void main() {
       StudentBatchScreen(
         saved: saved,
         historyService: _offlineHistory,
-        // Hors ligne : ni appel, ni lecture d'état possibles.
-        batchService: BatchService.withCaller(
-          _offlineCall,
-          statusReader: (_) async => throw Exception('offline'),
-        ),
+        // Hors ligne : ni écriture, ni lecture d'état possibles.
+        batchService: _offlineBatches(),
         draftStore: memory,
       ),
     );
@@ -258,7 +257,7 @@ void main() {
         StudentBatchScreen(
           files: files,
           historyService: PrintHistoryService.withReader((_) async => null),
-          batchService: BatchService.withCaller(_offlineCall),
+          batchService: _offlineBatches(),
           draftStore: memory,
         ),
       );
@@ -295,19 +294,15 @@ void main() {
       status: BatchStatus.controle,
     );
     // Le serveur applique « contrôlé -> brouillon » mais la réponse se perd.
-    var serverStatus = 'controle';
+    final backend = MemoryBatchBackend()
+      ..batches['lot-1'] = {'status': 'controle'}
+      ..loseResponse = true;
     await pump(
       tester,
       StudentBatchScreen(
         saved: saved,
         historyService: _offlineHistory,
-        batchService: BatchService.withCaller((name, data) {
-          serverStatus = data['to'] as String;
-          throw FirebaseFunctionsException(
-            code: 'unavailable',
-            message: 'reponse perdue',
-          );
-        }, statusReader: (_) async => serverStatus),
+        batchService: BatchService(backend),
         draftStore: memory,
       ),
     );
@@ -325,21 +320,14 @@ void main() {
   testWidgets(
     'premiere validation sans reponse : lot retrouve par son identifiant',
     (tester) async {
-      String? requestedId;
+      // Le lot est créé avec l'identifiant proposé, puis la réponse se perd.
+      final backend = MemoryBatchBackend()..loseResponse = true;
       await pump(
         tester,
         StudentBatchScreen(
           files: files,
           historyService: PrintHistoryService.withReader((_) async => null),
-          batchService: BatchService.withCaller((name, data) {
-            // Le serveur crée le lot avec l'identifiant proposé, puis la
-            // réponse se perd.
-            requestedId = data['batchId'] as String?;
-            throw FirebaseFunctionsException(
-              code: 'unavailable',
-              message: 'reponse perdue',
-            );
-          }, statusReader: (id) async => id == requestedId ? 'controle' : null),
+          batchService: BatchService(backend),
           draftStore: memory,
         ),
       );
@@ -355,9 +343,10 @@ void main() {
       await tapAndSettle(tester, 'Verifier');
       await tapAndSettle(tester, 'Valider le lot');
 
+      final requestedId = backend.batches.keys.single;
       expect(requestedId, matches(RegExp(r'^[A-Za-z0-9]{20}$')));
       expect(find.textContaining('Etat du lot : Controle'), findsOneWidget);
-      expect(find.textContaining(requestedId!), findsOneWidget);
+      expect(find.textContaining(requestedId), findsOneWidget);
       final after = await memory.load();
       expect(after!.batchId, requestedId);
     },

@@ -377,7 +377,7 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
     final files = await _pickImages(singleOnly: true);
     if (files == null) return;
 
-    // Traçage serveur AVANT génération : sans connexion, pas de PDF.
+    // Traçage dans Firestore AVANT génération : sans connexion, pas de PDF.
     try {
       _setLoading(true, 'Enregistrement de la duplication...');
       await BatchService.instance.recordDuplication(count);

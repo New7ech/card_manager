@@ -5,6 +5,8 @@ import 'package:flutter/material.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 
+import 'conflict_reasons_dialog.dart';
+
 import '../core/services/auth_service.dart';
 import '../core/services/batch_service.dart';
 import '../core/services/batch_state.dart';
@@ -31,7 +33,7 @@ class StudentBatchScreen extends StatefulWidget {
   /// Injectable pour les tests ; par défaut, lecture Firestore côté serveur.
   final PrintHistoryService? historyService;
 
-  /// Injectable pour les tests ; par défaut, Cloud Functions.
+  /// Injectable pour les tests ; par défaut, transactions Firestore.
   final BatchService? batchService;
 
   /// Injectable pour les tests ; par défaut, dossier de l'application.
@@ -387,27 +389,30 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
   Future<void> _confirmPrint() async {
     final draft = _draft!;
     final count = draft.cardsToPrint.length;
-    final sure = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text("Confirmer l'impression"),
-        content: Text(
-          'Confirmez-vous que les $count carte(s) de ce lot ont bien ete '
-          'imprimees ? Elles seront marquees comme imprimees dans '
-          "l'historique. Cette action est definitive.",
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Annuler'),
-          ),
-          ElevatedButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Confirmer'),
-          ),
-        ],
-      ),
-    );
+    // Reprise d'une confirmation par paquets : pas de nouvelle question.
+    final sure = _status == BatchStatus.confirmationEnCours
+        ? true
+        : await showDialog<bool>(
+            context: context,
+            builder: (ctx) => AlertDialog(
+              title: const Text("Confirmer l'impression"),
+              content: Text(
+                'Confirmez-vous que les $count carte(s) de ce lot ont bien ete '
+                'imprimees ? Elles seront marquees comme imprimees dans '
+                "l'historique. Cette action est definitive.",
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx, false),
+                  child: const Text('Annuler'),
+                ),
+                ElevatedButton(
+                  onPressed: () => Navigator.pop(ctx, true),
+                  child: const Text('Confirmer'),
+                ),
+              ],
+            ),
+          );
     if (sure != true) return;
 
     ConfirmResult? result;
@@ -418,16 +423,29 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
     if (confirmed == null || !mounted) return;
 
     if (!confirmed.ok) {
-      setState(() {
-        _status = BatchStatus.brouillon;
-        draft.invalidateHistory(confirmed.conflicts);
-      });
+      if (confirmed.status == BatchStatus.brouillon) {
+        // Rien n'a encore été confirmé : le lot est à revérifier.
+        setState(() {
+          _status = BatchStatus.brouillon;
+          draft.invalidateHistory(confirmed.conflicts);
+        });
+        _persist();
+        _showSnackBar(
+          "Carte(s) imprimee(s) entre-temps par un autre lot : "
+          "${confirmed.conflicts.join(', ')}. Verifiez l'historique a nouveau.",
+          isError: true,
+        );
+        return;
+      }
+      // Confirmation partielle : motif exigé pour les cartes en conflit.
+      setState(() => _status = BatchStatus.confirmationEnCours);
       _persist();
-      _showSnackBar(
-        "Carte(s) imprimee(s) entre-temps par un autre lot : "
-        "${confirmed.conflicts.join(', ')}. Verifiez l'historique a nouveau.",
-        isError: true,
-      );
+      final reasons = await askConflictReasons(context, confirmed.conflicts);
+      if (reasons == null || !mounted) return;
+      final saved = await _runStep('Enregistrement des motifs...', () async {
+        await _batches.resolveConflicts(_batchId!, reasons);
+      });
+      if (saved) await _confirmPrint();
       return;
     }
 
@@ -442,7 +460,7 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
     );
     _showSnackBar(
       'Impression confirmee : ${confirmed.printed} carte(s), '
-      "${confirmed.reprints} reimpression(s). Rapport d'audit envoye aux "
+      "${confirmed.reprints} reimpression(s). Rapport d'audit transmis aux "
       'administrateurs.',
     );
   }
@@ -777,6 +795,9 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
       ],
       BatchStatus.enregistreLocal || BatchStatus.envoyeImprimerie => [
         primary("Confirmer l'impression", Icons.verified, _confirmPrint),
+      ],
+      BatchStatus.confirmationEnCours => [
+        primary('Reprendre la confirmation', Icons.verified, _confirmPrint),
       ],
       BatchStatus.impressionConfirmee || BatchStatus.annule => [
         if (_batchId != null)

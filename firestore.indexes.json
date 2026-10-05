@@ -1,35 +1,45 @@
 {
   "indexes": [
     {
-      "collectionGroup": "report_recipients",
-      "queryScope": "COLLECTION",
-      "fields": [
-        { "fieldPath": "active", "order": "ASCENDING" },
-        { "fieldPath": "kinds", "arrayConfig": "CONTAINS" }
-      ]
-    },
-    {
       "collectionGroup": "cards",
       "queryScope": "COLLECTION",
       "fields": [
-        { "fieldPath": "hasOperator", "order": "ASCENDING" },
-        { "fieldPath": "lastPrintedAt", "order": "ASCENDING" }
+        {
+          "fieldPath": "hasOperator",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "lastPrintedAt",
+          "order": "ASCENDING"
+        }
       ]
     },
     {
       "collectionGroup": "print_events",
       "queryScope": "COLLECTION",
       "fields": [
-        { "fieldPath": "cardKey", "order": "ASCENDING" },
-        { "fieldPath": "createdAt", "order": "DESCENDING" }
+        {
+          "fieldPath": "cardKey",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "createdAt",
+          "order": "DESCENDING"
+        }
       ]
     },
     {
       "collectionGroup": "print_events",
       "queryScope": "COLLECTION",
       "fields": [
-        { "fieldPath": "operatorUid", "order": "ASCENDING" },
-        { "fieldPath": "createdAt", "order": "DESCENDING" }
+        {
+          "fieldPath": "operatorUid",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "createdAt",
+          "order": "DESCENDING"
+        }
       ]
     }
   ],

@@ -1,6 +1,6 @@
-// Cycle de vie d'un lot de cartes d'étudiant. Miroir exact de
-// functions/batch_state.js (le serveur fait foi) : toute modification doit
-// être reportée des deux côtés.
+// Cycle de vie d'un lot de cartes d'étudiant. Miroir exact des fonctions
+// simpleMove / confirmChunkOk de firestore.rules (les règles font foi) :
+// toute modification doit être reportée des deux côtés.
 
 enum BatchStatus {
   brouillon('brouillon', 'Brouillon'),
@@ -8,6 +8,7 @@ enum BatchStatus {
   pdfPrepare('pdf_prepare', 'PDF prepare'),
   enregistreLocal('enregistre_local', 'Enregistre localement'),
   envoyeImprimerie('envoye_imprimerie', "Envoye a l'imprimerie"),
+  confirmationEnCours('confirmation_en_cours', 'Confirmation en cours'),
   impressionConfirmee('impression_confirmee', 'Impression confirmee'),
   annule('annule', 'Annule');
 
@@ -30,6 +31,11 @@ enum BatchStatus {
 class BatchStateMachine {
   BatchStateMachine._();
 
+  /// Transitions autorisées.
+  /// - « enregistré / envoyé » -> brouillon : conflit d'historique détecté
+  ///   avant toute confirmation (le lot doit être revérifié).
+  /// - « confirmation en cours » : lot confirmé par paquets (limite des
+  ///   règles Firestore) ; il ne peut plus être annulé, seulement terminé.
   static const Map<BatchStatus, Set<BatchStatus>> transitions = {
     BatchStatus.brouillon: {BatchStatus.controle, BatchStatus.annule},
     BatchStatus.controle: {
@@ -43,17 +49,26 @@ class BatchStateMachine {
       BatchStatus.annule,
     },
     BatchStatus.enregistreLocal: {
+      BatchStatus.confirmationEnCours,
       BatchStatus.impressionConfirmee,
+      BatchStatus.brouillon,
       BatchStatus.annule,
     },
     BatchStatus.envoyeImprimerie: {
+      BatchStatus.confirmationEnCours,
       BatchStatus.impressionConfirmee,
+      BatchStatus.brouillon,
       BatchStatus.annule,
     },
+    BatchStatus.confirmationEnCours: {BatchStatus.impressionConfirmee},
     BatchStatus.impressionConfirmee: {},
     BatchStatus.annule: {},
   };
 
   static bool canTransition(BatchStatus from, BatchStatus to) =>
       transitions[from]!.contains(to);
+
+  /// États depuis lesquels la confirmation (paquet suivant) est possible.
+  static bool canConfirm(BatchStatus status) =>
+      canTransition(status, BatchStatus.impressionConfirmee);
 }

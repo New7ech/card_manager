@@ -1,7 +1,7 @@
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
-/// Les rapports Telegram sont désormais envoyés par les Cloud Functions
-/// (token dans Secret Manager, destinataires dans `report_recipients`).
+/// L'application n'envoie plus rien à Telegram : les rapports sont lus
+/// dans l'application par les admins, qui les partagent eux-mêmes.
 /// Ce service ne sert plus qu'à effacer la configuration qu'anciennes
 /// versions de l'application stockaient sur l'appareil.
 class TelegramService {

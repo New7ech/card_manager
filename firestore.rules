@@ -2,9 +2,15 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
+    // Formule gratuite (Spark) : pas de serveur applicatif. Toutes les
+    // garanties (rôles, cycle de vie des lots, confirmation atomique,
+    // journal en ajout seul) sont portées par ces règles et par des
+    // transactions Firestore côté application.
+    //
+    // Matrice des rôles identique à lib/core/services/role_policy.dart ;
+    // transitions identiques à lib/core/services/batch_state.dart.
+
     // ── Identité et rôles ────────────────────────────────────────────────
-    // Matrice identique à lib/core/services/role_policy.dart et
-    // functions/roles.js : toute modification doit être reportée aux trois.
 
     function isSignedIn() { return request.auth != null; }
 
@@ -26,9 +32,12 @@ service cloud.firestore {
 
     function isOwner(userId) { return isSignedIn() && request.auth.uid == userId; }
 
+    // Rétention : 4 mois. Seul un admin peut supprimer une donnée expirée.
+    function expired(date) {
+      return date is timestamp && date < request.time - duration.value(120, 'd');
+    }
+
     // ── users/{uid} ──────────────────────────────────────────────────────
-    // Le champ `role` n'est JAMAIS écrit par un client : uniquement par la
-    // Cloud Function setUserRole (Admin SDK) ou à la main depuis la console.
 
     // Création de son propre profil : actif, sans rôle.
     function isOwnerProfileCreate(userId) {
@@ -40,10 +49,9 @@ service cloud.firestore {
         && data.status == 'active';
     }
 
-    // Compteur d'activité : inchangé, ou en hausse si le rôle autorise
-    // l'action correspondante. Impressions, réimpressions et duplications
-    // sont comptées uniquement par les Cloud Functions ; seul l'OCR de
-    // maintenance (admin) reste compté par le client.
+    // Seul compteur encore tenu par le client : l'OCR de maintenance (admin).
+    // Les impressions et duplications sont calculées à partir des lots et du
+    // journal, jamais à partir de compteurs modifiables.
     function counterOk(name, allowed) {
       let before = resource.data.get('stats', {}).get(name, 0);
       let after = request.resource.data.get('stats', {}).get(name, 0);
@@ -84,13 +92,16 @@ service cloud.firestore {
              == resource.data.get('stats', {}).get('lastActivityAt', null);
     }
 
-    // Un admin agit sur le statut ou les compteurs d'un AUTRE compte.
+    // Un admin actif agit sur le statut, le rôle ou les compteurs d'un AUTRE
+    // compte (jamais le sien : il reste donc toujours au moins un admin).
     function isAdminUpdate(userId) {
       let changed = request.resource.data.diff(resource.data).affectedKeys();
       return isAdmin()
         && request.auth.uid != userId
-        && changed.hasOnly(['status', 'stats', 'updatedAt'])
+        && changed.hasOnly(['status', 'role', 'stats', 'updatedAt'])
         && request.resource.data.status in ['active', 'blocked', 'deleted']
+        && (!changed.hasAny(['role'])
+            || request.resource.data.role in ['admin', 'imprimerie', 'user'])
         && (!changed.hasAny(['stats']) || adminStatsResetOk());
     }
 
@@ -105,92 +116,298 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // ── cards/{type_valeur} : historique central des impressions ─────────
-    // Lecture d'une carte connue (l'opérateur a l'identifiant sous les yeux) ;
-    // pas de listing pour les non-admins (pas d'aspiration de l'historique).
-    // Aucune écriture client : uniquement la confirmation côté serveur.
-    match /cards/{cardKey} {
-      allow get: if canClasserEtudiant();
-      allow list: if isAdmin();
-      allow create, update, delete: if false;
+    // ── Lots : batches/{batchId} ─────────────────────────────────────────
+
+    function batchPath(batchId) {
+      return /databases/$(database)/documents/batches/$(batchId);
+    }
+    function batchBefore(batchId) { return get(batchPath(batchId)).data; }
+    function batchAfter(batchId) { return getAfter(batchPath(batchId)).data; }
+
+    function isBatchOwner(b) {
+      return canClasserEtudiant() && b.ownerUid == request.auth.uid;
     }
 
-    // ── batches, print_events, duplication_events ────────────────────────
-    // Écrits exclusivement par les Cloud Functions (transitions validées,
-    // confirmation atomique). Journaux en ajout seul : personne, pas même un
-    // admin, ne peut modifier ou supprimer un événement depuis un client.
+    function validBatchContent(d) {
+      return d.itemKeys is list && d.itemKeys.size() >= 1 && d.itemKeys.size() <= 200
+        && d.itemKeys.toSet().size() == d.itemKeys.size()
+        && d.items is list && d.items.size() >= d.itemKeys.size() && d.items.size() <= 200
+        && d.reasons is map && d.reasons.keys().hasOnly(d.itemKeys)
+        && d.cardCount == d.itemKeys.size()
+        && d.reprintCount == d.reasons.size()
+        && d.removedCount == d.items.size() - d.itemKeys.size();
+    }
 
-    function ownsBatch() {
-      return canClasserEtudiant() && resource.data.ownerUid == request.auth.uid;
+    // Transitions simples (hors confirmation). Retour en brouillon depuis
+    // « enregistré / envoyé » : conflit d'historique avant toute confirmation.
+    function simpleMove(from, to) {
+      return (from == 'brouillon' && to == 'annule')
+        || (from == 'controle' && to in ['brouillon', 'pdf_prepare', 'annule'])
+        || (from == 'pdf_prepare' && to in ['enregistre_local', 'envoye_imprimerie', 'annule'])
+        || (from in ['enregistre_local', 'envoye_imprimerie'] && to in ['brouillon', 'annule']);
+    }
+
+    function simpleMoveOk(before, after, changed) {
+      let to = after.status;
+      return simpleMove(before.status, to)
+        && (isBatchOwner(before) || (isAdmin() && to == 'annule'))
+        && changed.hasOnly(['status', 'updatedAt', 'pdfSha256', 'cancelReason'])
+        && (to == 'pdf_prepare'
+              ? after.pdfSha256 is string && after.pdfSha256.matches('^[0-9a-f]{64}$')
+              : !changed.hasAny(['pdfSha256']))
+        && (to == 'annule'
+              ? after.get('cancelReason', '') is string && after.get('cancelReason', '').size() <= 200
+              : !changed.hasAny(['cancelReason']));
+    }
+
+    // Nouvelle validation d'un lot revenu en brouillon.
+    function resubmitOk(before, after, changed) {
+      return before.status == 'brouillon' && after.status == 'controle'
+        && isBatchOwner(before)
+        && changed.hasOnly(['status', 'items', 'itemKeys', 'reasons', 'cardCount',
+                            'reprintCount', 'removedCount', 'updatedAt'])
+        && validBatchContent(after);
+    }
+
+    // Ajout de motifs (carte imprimée entre-temps par un autre lot) pendant
+    // la confirmation : uniquement des ajouts, jamais de modification.
+    function addReasonsOk(before, after, changed) {
+      return before.status in ['enregistre_local', 'envoye_imprimerie', 'confirmation_en_cours']
+        && after.status == before.status
+        && isBatchOwner(before)
+        && changed.hasOnly(['reasons', 'reprintCount', 'updatedAt'])
+        && after.reasons.keys().hasOnly(before.itemKeys)
+        && after.reasons.diff(before.reasons).changedKeys().size() == 0
+        && after.reasons.diff(before.reasons).removedKeys().size() == 0
+        && after.reprintCount == after.reasons.size();
+    }
+
+    // Chaque carte nouvellement confirmée dans ce paquet doit avoir son
+    // événement de journal (lui-même lié à la mise à jour de la carte).
+    function eventWritten(batchId, before, after, i) {
+      return after.confirmedKeys.size() <= before.confirmedKeys.size() + i
+        || existsAfter(/databases/$(database)/documents/print_events/$(batchId + '_' + after.confirmedKeys[before.confirmedKeys.size() + i]));
+    }
+
+    // Confirmation par paquets de 6 cartes au plus (limite d'appels des
+    // règles). Le lot n'est « impression confirmée » qu'avec toutes ses
+    // cartes, et seulement avec son rapport d'audit écrit dans la même
+    // transaction.
+    function confirmChunkOk(batchId, before, after, changed) {
+      let added = after.confirmedKeys.size() - before.confirmedKeys.size();
+      let complete = after.confirmedKeys.size() == before.cardCount;
+      return before.status in ['enregistre_local', 'envoye_imprimerie', 'confirmation_en_cours']
+        && after.status == (complete ? 'impression_confirmee' : 'confirmation_en_cours')
+        && (isBatchOwner(before) || isAdmin())
+        && changed.hasOnly(['status', 'confirmedKeys', 'confirmedCount', 'confirmedAt',
+                            'confirmedByUid', 'updatedAt'])
+        && after.confirmedKeys.hasAll(before.confirmedKeys)
+        && after.confirmedKeys.hasOnly(before.itemKeys)
+        && after.confirmedKeys.toSet().size() == after.confirmedKeys.size()
+        && added >= 1 && added <= 6
+        && after.confirmedCount == after.confirmedKeys.size()
+        && (complete
+              ? after.confirmedAt == request.time
+                && after.confirmedByUid == request.auth.uid
+                && existsAfter(/databases/$(database)/documents/reports/$(batchId + '_audit'))
+              : !changed.hasAny(['confirmedAt', 'confirmedByUid']))
+        && eventWritten(batchId, before, after, 0)
+        && eventWritten(batchId, before, after, 1)
+        && eventWritten(batchId, before, after, 2)
+        && eventWritten(batchId, before, after, 3)
+        && eventWritten(batchId, before, after, 4)
+        && eventWritten(batchId, before, after, 5);
     }
 
     match /batches/{batchId} {
-      allow get, list: if isAdmin() || ownsBatch();
-      allow create, update, delete: if false;
+      allow get, list: if isAdmin()
+        || (canClasserEtudiant() && resource.data.ownerUid == request.auth.uid);
+      allow create: if canClasserEtudiant()
+        && batchId.matches('^[A-Za-z0-9]{20}$')
+        && request.resource.data.keys().hasOnly([
+             'ownerUid', 'ownerName', 'status', 'items', 'itemKeys', 'reasons',
+             'cardCount', 'reprintCount', 'removedCount', 'confirmedKeys',
+             'confirmedCount', 'createdAt', 'updatedAt'])
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.ownerName == myProfile().get('username', '')
+        && request.resource.data.status == 'controle'
+        && validBatchContent(request.resource.data)
+        && request.resource.data.confirmedKeys == []
+        && request.resource.data.confirmedCount == 0
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if request.resource.data.updatedAt == request.time
+        && request.resource.data.ownerUid == resource.data.ownerUid
+        && (simpleMoveOk(resource.data, request.resource.data,
+                         request.resource.data.diff(resource.data).affectedKeys())
+            || resubmitOk(resource.data, request.resource.data,
+                          request.resource.data.diff(resource.data).affectedKeys())
+            || addReasonsOk(resource.data, request.resource.data,
+                            request.resource.data.diff(resource.data).affectedKeys())
+            || confirmChunkOk(batchId, resource.data, request.resource.data,
+                              request.resource.data.diff(resource.data).affectedKeys()));
+      allow delete: if isAdmin() && expired(resource.data.get('updatedAt', null));
     }
+
+    // ── Historique central : cards/{type_valeur} ─────────────────────────
+
+    // La carte n'est marquée imprimée que si elle vient d'être ajoutée aux
+    // cartes confirmées d'un lot, avec son événement de journal ; une
+    // réimpression exige le motif enregistré dans le lot.
+    function newlyConfirmed(batchId, cardKey) {
+      let after = batchAfter(batchId);
+      return after.status in ['confirmation_en_cours', 'impression_confirmee']
+        && cardKey in after.confirmedKeys
+        && !(cardKey in batchBefore(batchId).confirmedKeys)
+        && (isBatchOwner(after) || isAdmin());
+    }
+
+    function cardPrintOk(cardKey) {
+      let d = request.resource.data;
+      let batchId = d.lastBatchId;
+      let before = resource == null ? 0 : resource.data.get('printCount', 0);
+      let b = batchAfter(batchId);
+      let ev = getAfter(/databases/$(database)/documents/print_events/$(batchId + '_' + cardKey)).data;
+      return newlyConfirmed(batchId, cardKey)
+        && d.keys().hasOnly(['idType', 'printCount', 'firstPrintedAt', 'lastPrintedAt',
+                             'lastPrintedByUid', 'lastPrintedByName', 'lastBatchId',
+                             'hasOperator'])
+        && d.printCount == before + 1
+        && d.lastPrintedAt == request.time
+        && d.lastPrintedByUid == b.ownerUid
+        && d.lastPrintedByName == b.ownerName
+        && d.hasOperator == true
+        && (resource == null
+              ? d.firstPrintedAt == request.time
+              : d.get('firstPrintedAt', null) == resource.data.get('firstPrintedAt', null))
+        && ev.printIndex == d.printCount
+        && (before == 0
+              ? ev.kind == 'print' && ev.reason == ''
+              : ev.kind == 'reprint'
+                && ev.reason == b.reasons.get(cardKey, '')
+                && ev.reason.size() > 0);
+    }
+
+    // Purge de rétention par un admin : efface l'opérateur et le lot de la
+    // dernière impression (plus de 4 mois) ; la trace minimale reste.
+    function cardPurgeOk() {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      return isAdmin()
+        && expired(resource.data.get('lastPrintedAt', null))
+        && changed.hasOnly(['hasOperator', 'lastPrintedByUid', 'lastPrintedByName', 'lastBatchId'])
+        && request.resource.data.hasOperator == false
+        && !request.resource.data.keys().hasAny(['lastPrintedByUid', 'lastPrintedByName', 'lastBatchId']);
+    }
+
+    match /cards/{cardKey} {
+      // Lecture d'une carte connue (l'opérateur a l'identifiant sous les
+      // yeux) ; pas de listing pour les non-admins.
+      allow get: if canClasserEtudiant();
+      allow list: if isAdmin();
+      allow create: if cardPrintOk(cardKey);
+      allow update: if cardPrintOk(cardKey) || cardPurgeOk();
+      allow delete: if false;
+    }
+
+    // ── Journal d'impression : print_events/{batchId}_{cardKey} ──────────
+    // Ajout seul : création liée à la confirmation de la carte ; aucune
+    // modification ; suppression par un admin seulement après 4 mois.
 
     match /print_events/{eventId} {
       allow get, list: if isAdmin()
         || (isActive() && resource.data.operatorUid == request.auth.uid);
-      allow create, update, delete: if false;
+      allow create: if eventId == request.resource.data.batchId + '_' + request.resource.data.cardKey
+        && request.resource.data.keys().hasOnly([
+             'batchId', 'cardKey', 'idType', 'value', 'kind', 'reason', 'printIndex',
+             'operatorUid', 'operatorName', 'confirmedByUid', 'createdAt'])
+        && newlyConfirmed(request.resource.data.batchId, request.resource.data.cardKey)
+        && request.resource.data.operatorUid == batchAfter(request.resource.data.batchId).ownerUid
+        && request.resource.data.operatorName == batchAfter(request.resource.data.batchId).ownerName
+        && request.resource.data.confirmedByUid == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && getAfter(/databases/$(database)/documents/cards/$(request.resource.data.cardKey)).data.lastBatchId
+             == request.resource.data.batchId;
+      allow update: if false;
+      allow delete: if isAdmin() && expired(resource.data.get('createdAt', null));
     }
+
+    // ── Duplications (cartes de visite) ──────────────────────────────────
 
     match /duplication_events/{eventId} {
       allow get, list: if isAdmin()
         || (isActive() && resource.data.operatorUid == request.auth.uid);
-      allow create, update, delete: if false;
+      allow create: if canClasserVisite()
+        && request.resource.data.keys().hasOnly(['operatorUid', 'operatorName', 'copies', 'createdAt'])
+        && request.resource.data.operatorUid == request.auth.uid
+        && request.resource.data.operatorName == myProfile().get('username', '')
+        && request.resource.data.copies is int
+        && request.resource.data.copies >= 1 && request.resource.data.copies <= 30
+        && request.resource.data.createdAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin() && expired(resource.data.get('createdAt', null));
     }
 
-    // ── Rapports ─────────────────────────────────────────────────────────
-    // Destinataires : liste centralisée, gérée uniquement par les admins.
-    // Le token Telegram n'est jamais dans Firestore (Secret Manager).
+    // ── Rapports internes : reports/{batchId}_{audit|final} ──────────────
+    // Audit : écrit dans la même transaction que la confirmation complète.
+    // Final : publié une seule fois par l'opérateur (identifiant fixe).
+    // Lus par les admins dans l'application, qui peuvent les partager.
 
-    function validRecipient() {
-      let d = request.resource.data;
-      return d.keys().hasOnly(['label', 'chatId', 'kinds', 'active', 'createdAt', 'updatedAt'])
-        && d.label is string && d.label.size() > 0 && d.label.size() <= 60
-        && d.chatId is string
-        && d.chatId.matches('^(-?[0-9]{1,20}|@[A-Za-z0-9_]{5,32})$')
-        && d.kinds is list && d.kinds.size() > 0 && d.kinds.hasOnly(['audit', 'final'])
-        && d.active is bool;
-    }
-
-    match /report_recipients/{recipientId} {
-      allow get, list: if isAdmin();
-      allow create, update: if isAdmin() && validRecipient();
-      allow delete: if isAdmin();
-    }
-
-    // Envois de rapports (idempotence, échecs) : écrits par le serveur.
-    match /report_dispatches/{dispatchId} {
+    match /reports/{reportId} {
       allow get, list: if isAdmin()
         || (isActive() && resource.data.ownerUid == request.auth.uid);
-      allow create, update, delete: if false;
+      allow create: if request.resource.data.keys().hasOnly([
+             'batchId', 'kind', 'ownerUid', 'ownerName', 'createdByUid', 'createdAt', 'seenBy'])
+        && request.resource.data.kind in ['audit', 'final']
+        && reportId == request.resource.data.batchId + '_' + request.resource.data.kind
+        && request.resource.data.ownerUid == batchAfter(request.resource.data.batchId).ownerUid
+        && request.resource.data.ownerName == batchAfter(request.resource.data.batchId).ownerName
+        && request.resource.data.createdByUid == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.seenBy == []
+        && (isBatchOwner(batchAfter(request.resource.data.batchId)) || isAdmin())
+        && (request.resource.data.kind == 'audit'
+              ? batchAfter(request.resource.data.batchId).status == 'impression_confirmee'
+              : batchAfter(request.resource.data.batchId).status in ['impression_confirmee', 'annule']);
+      // Un admin marque le rapport comme lu (ajout de son propre uid).
+      allow update: if isAdmin()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['seenBy'])
+        && request.resource.data.seenBy.hasAll(resource.data.seenBy)
+        && request.resource.data.seenBy.toSet().difference(resource.data.seenBy.toSet())
+             == [request.auth.uid].toSet();
+      allow delete: if isAdmin() && expired(resource.data.get('createdAt', null));
     }
 
     // ── activity_feed ────────────────────────────────────────────────────
-    // 'Impression', 'Duplication', 'Modif Role', 'Echec Rapport' : écrits
-    // par le serveur.
 
-    function feedActionOk(action, count) {
+    function feedActionOk(action, count, refId) {
       return (action == 'OCR' && canMaintenance() && count is int && count >= 0)
-        || (action in ['Blocage', 'Deblocage', 'Suppression', 'Reinitialisation Stats']
-            && isAdmin() && count == null);
+        || (action in ['Blocage', 'Deblocage', 'Suppression', 'Reinitialisation Stats', 'Modif Role']
+            && isAdmin() && count == null)
+        || (action == 'Duplication' && canClasserVisite() && refId is string
+            && getAfter(/databases/$(database)/documents/duplication_events/$(refId)).data.copies == count
+            && getAfter(/databases/$(database)/documents/duplication_events/$(refId)).data.operatorUid == request.auth.uid)
+        || (action == 'Impression' && canClasserEtudiant() && refId is string
+            && batchAfter(refId).status == 'impression_confirmee'
+            && batchAfter(refId).cardCount == count
+            && (batchAfter(refId).ownerUid == request.auth.uid || isAdmin()));
     }
 
     match /activity_feed/{docId} {
       allow create: if isActive()
         && request.resource.data.keys().hasOnly(
-             ['userId', 'username', 'action', 'details', 'count', 'timestamp'])
+             ['userId', 'username', 'action', 'details', 'count', 'timestamp', 'refId'])
         && request.resource.data.userId == request.auth.uid
         && request.resource.data.username == myProfile().get('username', '')
         && request.resource.data.timestamp == request.time
         && request.resource.data.details is string
         && request.resource.data.details.size() <= 500
-        && feedActionOk(request.resource.data.action, request.resource.data.get('count', null));
+        && feedActionOk(request.resource.data.action,
+                        request.resource.data.get('count', null),
+                        request.resource.data.get('refId', null));
       allow get, list: if isAdmin();
-      // Journal en ajout seul : aucune modification ni suppression.
-      allow update, delete: if false;
+      // Journal en ajout seul ; purge des entrées de plus de 4 mois.
+      allow update: if false;
+      allow delete: if isAdmin() && expired(resource.data.get('timestamp', null));
     }
   }
 }

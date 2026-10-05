@@ -1,6 +1,8 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 
+import 'conflict_reasons_dialog.dart';
+
 import '../core/services/auth_service.dart';
 import '../core/services/batch_service.dart';
 import '../core/services/batch_state.dart';
@@ -67,20 +69,29 @@ class _MyBatchesScreenState extends State<MyBatchesScreen> {
   }
 
   Future<void> _confirm(String batchId, BatchStatus status, int count) async {
-    final sure = await _ask(
-      "Confirmer l'impression",
-      'Confirmez-vous que les $count carte(s) du lot ont bien ete imprimees ? '
-          'Cette action est definitive.',
-    );
+    // Reprise d'une confirmation par paquets : pas de nouvelle question.
+    final sure =
+        status == BatchStatus.confirmationEnCours ||
+        await _ask(
+          "Confirmer l'impression",
+          'Confirmez-vous que les $count carte(s) du lot ont bien ete '
+              'imprimees ? Cette action est definitive.',
+        );
     if (!sure) return;
+    ConfirmResult? partial;
     await _run(() async {
       final result = await BatchService.instance.confirm(batchId, status);
       if (!result.ok) {
-        _showSnackBar(
-          'Carte(s) imprimee(s) entre-temps : ${result.conflicts.join(', ')}. '
-          'Le lot est revenu en brouillon.',
-          isError: true,
-        );
+        if (result.status == BatchStatus.brouillon) {
+          _showSnackBar(
+            'Carte(s) imprimee(s) entre-temps : ${result.conflicts.join(', ')}. '
+            "Le lot est revenu en brouillon : reprenez-le depuis « Classer "
+            "carte d'etudiant ».",
+            isError: true,
+          );
+        } else {
+          partial = result;
+        }
         return;
       }
       await DatabaseService.instance.logActivity(
@@ -92,6 +103,20 @@ class _MyBatchesScreenState extends State<MyBatchesScreen> {
       );
       _showSnackBar('Impression confirmee : ${result.printed} carte(s).');
     });
+
+    // Confirmation partielle : motif exigé pour les cartes en conflit.
+    final pending = partial;
+    if (pending == null || !mounted) return;
+    final reasons = await askConflictReasons(context, pending.conflicts);
+    if (reasons == null || !mounted) return;
+    var saved = false;
+    await _run(() async {
+      await BatchService.instance.resolveConflicts(batchId, reasons);
+      saved = true;
+    });
+    if (saved) {
+      await _confirm(batchId, BatchStatus.confirmationEnCours, count);
+    }
   }
 
   Future<void> _cancel(String batchId, BatchStatus status) async {
@@ -176,16 +201,21 @@ class _MyBatchesScreenState extends State<MyBatchesScreen> {
               alignment: WrapAlignment.end,
               spacing: 8,
               children: [
-                TextButton(
-                  onPressed: _isBusy ? null : () => _cancel(doc.id, status),
-                  child: const Text('Annuler'),
-                ),
+                if (BatchStateMachine.canTransition(status, BatchStatus.annule))
+                  TextButton(
+                    onPressed: _isBusy ? null : () => _cancel(doc.id, status),
+                    child: const Text('Annuler'),
+                  ),
                 if (canConfirm)
                   ElevatedButton(
                     onPressed: _isBusy
                         ? null
                         : () => _confirm(doc.id, status, count),
-                    child: const Text("Confirmer l'impression"),
+                    child: Text(
+                      status == BatchStatus.confirmationEnCours
+                          ? 'Reprendre la confirmation'
+                          : "Confirmer l'impression",
+                    ),
                   ),
               ],
             ),

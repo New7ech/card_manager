@@ -1,7 +1,6 @@
 import 'dart:async';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:cloud_functions/cloud_functions.dart';
 import 'package:firebase_auth/firebase_auth.dart' as firebase_auth;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -30,6 +29,12 @@ class AuthResult {
   final User? user;
 
   AuthResult({required this.success, required this.message, this.user});
+}
+
+class _RoleChangeException implements Exception {
+  final String message;
+
+  const _RoleChangeException(this.message);
 }
 
 class _ProfileException implements Exception {
@@ -106,9 +111,13 @@ class AuthService {
     RolePolicy.require(user.role, action);
   }
 
-  /// Change le rôle d'un utilisateur via la Cloud Function `setUserRole`,
-  /// seule autorisée à écrire le champ `role` (vérifications en transaction :
-  /// appelant admin actif, pas soi-même, rôle valide, dernier admin protégé).
+  /// Change le rôle d'un autre utilisateur (admin uniquement).
+  /// Transaction Firestore : l'appelant et la cible sont relus au moment de
+  /// l'écriture. Si deux admins se rétrogradent mutuellement en même temps,
+  /// la seconde transaction relit un appelant qui n'est plus admin et échoue :
+  /// il reste toujours au moins un administrateur. Les règles Firestore
+  /// refusent en plus toute modification de son propre rôle et tout rôle
+  /// inconnu.
   Future<AuthResult> changeUserRole({
     required String targetUid,
     required String? currentTargetRole,
@@ -124,20 +133,51 @@ class AuthService {
       newRole: newRole,
       activeAdminCount: activeAdminCount,
     );
-    if (localError != null) {
-      return AuthResult(success: false, message: localError);
+    if (localError != null || actor == null) {
+      return AuthResult(
+        success: false,
+        message: localError ?? 'Aucune session active.',
+      );
     }
 
     try {
-      await FirebaseFunctions.instance.httpsCallable('setUserRole').call({
-        'uid': targetUid,
-        'role': newRole,
-      });
+      await _firestore.runTransaction((tx) async {
+        final actorSnap = await tx.get(_usersCollection.doc(actor.id));
+        final targetSnap = await tx.get(_usersCollection.doc(targetUid));
+        final actorData = actorSnap.data() ?? {};
+        final targetData = targetSnap.data();
+        if (actorData['role'] != AppRole.admin.value ||
+            actorData['status'] != 'active') {
+          throw const _RoleChangeException(
+            'Seul un administrateur actif peut modifier les roles.',
+          );
+        }
+        if (targetData == null) {
+          throw const _RoleChangeException('Utilisateur introuvable.');
+        }
+        final targetName = targetData['username'] ?? targetUid;
+        tx.update(_usersCollection.doc(targetUid), {
+          'role': newRole,
+          'updatedAt': FieldValue.serverTimestamp(),
+        });
+        tx.set(_firestore.collection('activity_feed').doc(), {
+          'userId': actor.id,
+          'username': actorData['username'] ?? actor.username,
+          'action': 'Modif Role',
+          'details': 'Role de $targetName change en : $newRole',
+          'count': null,
+          'timestamp': FieldValue.serverTimestamp(),
+        });
+      }, timeout: const Duration(seconds: 20));
       return AuthResult(success: true, message: 'Role mis a jour.');
-    } on FirebaseFunctionsException catch (e) {
+    } on _RoleChangeException catch (e) {
+      return AuthResult(success: false, message: e.message);
+    } on FirebaseException catch (e) {
       return AuthResult(
         success: false,
-        message: e.message ?? 'Modification du role impossible.',
+        message: e.code == 'permission-denied'
+            ? 'Modification du role refusee par les regles de securite.'
+            : 'Modification du role impossible. Verifiez la connexion internet.',
       );
     } catch (_) {
       return AuthResult(
@@ -159,8 +199,9 @@ class AuthService {
     final firebaseUser = _auth.currentUser;
     if (firebaseUser == null) return;
 
-    // Impressions et duplications sont comptées par les Cloud Functions
-    // (confirmBatch, recordDuplication) ; seul l'OCR de maintenance reste ici.
+    // Impressions et duplications sont calculées à partir des lots et du
+    // journal (jamais de compteurs client) ; seul l'OCR de maintenance reste
+    // compté ici.
     final statField = switch (action) {
       'OCR' => 'stats.ocr',
       _ => null,
@@ -398,7 +439,7 @@ class AuthService {
             ? 'Nouveau compte Google cree et active.'
             : 'Utilisateur connecte avec Google.',
       );
-      // Notification « nouveau compte » : Cloud Function onUserCreated.
+      // Nouveau compte sans rôle : visible des admins (onglet Utilisateurs).
 
       return AuthResult(
         success: true,

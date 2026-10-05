@@ -1,0 +1,396 @@
+import 'package:cloud_firestore/cloud_firestore.dart';
+
+import 'batch_state.dart';
+
+/// Erreur métier d'une opération de lot (message affichable).
+class BatchException implements Exception {
+  final String message;
+
+  /// Identifiants (matricules) des cartes en conflit avec l'historique.
+  final List<String> conflicts;
+
+  const BatchException(this.message, {this.conflicts = const []});
+
+  @override
+  String toString() => message;
+}
+
+/// Résultat d'un paquet de confirmation.
+class ChunkOutcome {
+  /// Toutes les cartes du lot sont confirmées.
+  final bool complete;
+  final int printed;
+  final int reprints;
+
+  /// Cartes imprimées entre-temps par un autre lot, sans motif dans ce lot :
+  /// rien n'a été écrit pour ce paquet.
+  final List<String> conflicts;
+
+  /// Nombre de cartes déjà confirmées avant ce paquet.
+  final int confirmedBefore;
+
+  /// État du lot lu dans la transaction, avant ce paquet.
+  final BatchStatus statusBefore;
+
+  /// Nombre total de cartes à imprimer dans le lot.
+  final int cardCount;
+
+  const ChunkOutcome({
+    required this.complete,
+    required this.printed,
+    required this.reprints,
+    required this.conflicts,
+    required this.confirmedBefore,
+    required this.statusBefore,
+    required this.cardCount,
+  });
+}
+
+/// Stockage des lots. Formule gratuite (Spark) : pas de serveur applicatif,
+/// toutes les opérations sont des transactions Firestore validées par
+/// firestore.rules. Les transactions échouent hors ligne : le lot reste
+/// alors dans son dernier état enregistré sur le serveur.
+abstract class BatchBackend {
+  Future<void> submit({
+    required String batchId,
+    required String ownerUid,
+    required String ownerName,
+    required Map<String, dynamic> content,
+  });
+
+  Future<void> setStatus(
+    String batchId, {
+    required BatchStatus from,
+    required BatchStatus to,
+    Map<String, dynamic> extra = const {},
+  });
+
+  Future<ChunkOutcome> confirmChunk(
+    String batchId, {
+    required String actorUid,
+    int maxCards = FirestoreBatchBackend.maxCardsPerChunk,
+  });
+
+  Future<void> addReasons(String batchId, Map<String, String> reasons);
+
+  Future<String?> readStatus(String batchId);
+
+  /// Publie le rapport final ; `false` s'il l'était déjà.
+  Future<bool> publishFinalReport(String batchId, {required String actorUid});
+
+  Future<void> recordDuplication({
+    required int copies,
+    required String uid,
+    required String username,
+  });
+
+  Future<void> logImpression({
+    required String batchId,
+    required int count,
+    required String uid,
+    required String username,
+  });
+}
+
+class FirestoreBatchBackend implements BatchBackend {
+  /// Limite imposée par les règles (nombre d'accès get/exists par requête).
+  static const int maxCardsPerChunk = 6;
+
+  static const _timeout = Duration(seconds: 20);
+
+  FirebaseFirestore get _db => FirebaseFirestore.instance;
+
+  DocumentReference<Map<String, dynamic>> _batch(String id) =>
+      _db.collection('batches').doc(id);
+
+  @override
+  Future<void> submit({
+    required String batchId,
+    required String ownerUid,
+    required String ownerName,
+    required Map<String, dynamic> content,
+  }) {
+    return _db.runTransaction((tx) async {
+      final ref = _batch(batchId);
+      final snap = await tx.get(ref);
+      if (snap.exists) {
+        // Lot déjà connu du serveur (nouvelle validation ou réponse perdue).
+        final status = snap.data()?['status'];
+        if (status != BatchStatus.brouillon.value) {
+          throw BatchException(
+            'Le lot est deja a l\'etat « ${BatchStatus.tryParse(status as String?)?.label ?? status} ».',
+          );
+        }
+        tx.update(ref, {
+          ...content,
+          'status': BatchStatus.controle.value,
+          'updatedAt': FieldValue.serverTimestamp(),
+        });
+      } else {
+        tx.set(ref, {
+          ...content,
+          'ownerUid': ownerUid,
+          'ownerName': ownerName,
+          'status': BatchStatus.controle.value,
+          'confirmedKeys': <String>[],
+          'confirmedCount': 0,
+          'createdAt': FieldValue.serverTimestamp(),
+          'updatedAt': FieldValue.serverTimestamp(),
+        });
+      }
+    }, timeout: _timeout);
+  }
+
+  @override
+  Future<void> setStatus(
+    String batchId, {
+    required BatchStatus from,
+    required BatchStatus to,
+    Map<String, dynamic> extra = const {},
+  }) {
+    return _db.runTransaction((tx) async {
+      final ref = _batch(batchId);
+      final snap = await tx.get(ref);
+      final current = snap.data()?['status'] as String?;
+      if (current != from.value) {
+        throw BatchException(
+          "Le lot a change d'etat sur le serveur "
+          '(${BatchStatus.tryParse(current)?.label ?? 'introuvable'}).',
+        );
+      }
+      tx.update(ref, {
+        ...extra,
+        'status': to.value,
+        'updatedAt': FieldValue.serverTimestamp(),
+      });
+    }, timeout: _timeout);
+  }
+
+  @override
+  Future<ChunkOutcome> confirmChunk(
+    String batchId, {
+    required String actorUid,
+    int maxCards = maxCardsPerChunk,
+  }) {
+    return _db.runTransaction((tx) async {
+      final batchRef = _batch(batchId);
+      final batchSnap = await tx.get(batchRef);
+      final b = batchSnap.data();
+      if (b == null) throw const BatchException('Lot introuvable.');
+      final statusBefore = BatchStatus.tryParse(b['status'] as String?);
+      if (statusBefore == null || !BatchStateMachine.canConfirm(statusBefore)) {
+        throw BatchException(
+          'Confirmation impossible depuis « ${statusBefore?.label ?? b['status']} ».',
+        );
+      }
+      final itemKeys = List<String>.from(b['itemKeys'] as List);
+      final confirmed = List<String>.from(b['confirmedKeys'] as List? ?? []);
+      final reasons = Map<String, dynamic>.from(b['reasons'] as Map? ?? {});
+      final items = [
+        for (final raw in b['items'] as List) Map<String, dynamic>.from(raw),
+      ];
+      final pending = itemKeys
+          .where((k) => !confirmed.contains(k))
+          .take(maxCards)
+          .toList();
+
+      // Lectures (toutes avant les écritures).
+      final cardSnaps = [
+        for (final key in pending)
+          await tx.get(_db.collection('cards').doc(key)),
+      ];
+
+      String valueOf(String key) =>
+          items.firstWhere((i) => i['key'] == key)['value'] as String;
+
+      final conflicts = <String>[];
+      for (var i = 0; i < pending.length; i++) {
+        final printCount =
+            (cardSnaps[i].data()?['printCount'] as num?)?.toInt() ?? 0;
+        final reason = (reasons[pending[i]] as String? ?? '').trim();
+        if (printCount > 0 && reason.isEmpty) {
+          conflicts.add(valueOf(pending[i]));
+        }
+      }
+      if (conflicts.isNotEmpty) {
+        return ChunkOutcome(
+          complete: false,
+          printed: 0,
+          reprints: 0,
+          conflicts: conflicts,
+          confirmedBefore: confirmed.length,
+          statusBefore: statusBefore,
+          cardCount: itemKeys.length,
+        );
+      }
+
+      final now = FieldValue.serverTimestamp();
+      var reprints = 0;
+      for (var i = 0; i < pending.length; i++) {
+        final key = pending[i];
+        final card = cardSnaps[i].data();
+        final before = (card?['printCount'] as num?)?.toInt() ?? 0;
+        final reprint = before > 0;
+        if (reprint) reprints++;
+        tx.set(_db.collection('cards').doc(key), {
+          'idType': items.firstWhere((it) => it['key'] == key)['idType'],
+          'printCount': before + 1,
+          if (card == null)
+            'firstPrintedAt': now
+          else if (card['firstPrintedAt'] != null)
+            'firstPrintedAt': card['firstPrintedAt'],
+          'lastPrintedAt': now,
+          'lastPrintedByUid': b['ownerUid'],
+          'lastPrintedByName': b['ownerName'],
+          'lastBatchId': batchId,
+          'hasOperator': true,
+        });
+        tx.set(_db.collection('print_events').doc('${batchId}_$key'), {
+          'batchId': batchId,
+          'cardKey': key,
+          'idType': items.firstWhere((it) => it['key'] == key)['idType'],
+          'value': valueOf(key),
+          'kind': reprint ? 'reprint' : 'print',
+          'reason': reprint ? (reasons[key] as String).trim() : '',
+          'printIndex': before + 1,
+          'operatorUid': b['ownerUid'],
+          'operatorName': b['ownerName'],
+          'confirmedByUid': actorUid,
+          'createdAt': now,
+        });
+      }
+
+      final allConfirmed = [...confirmed, ...pending];
+      final complete = allConfirmed.length == itemKeys.length;
+      tx.update(batchRef, {
+        'confirmedKeys': allConfirmed,
+        'confirmedCount': allConfirmed.length,
+        'status': complete
+            ? BatchStatus.impressionConfirmee.value
+            : BatchStatus.confirmationEnCours.value,
+        'updatedAt': now,
+        if (complete) 'confirmedAt': now,
+        if (complete) 'confirmedByUid': actorUid,
+      });
+      if (complete) {
+        // Rapport d'audit : même transaction que la confirmation complète.
+        tx.set(_db.collection('reports').doc('${batchId}_audit'), {
+          'batchId': batchId,
+          'kind': 'audit',
+          'ownerUid': b['ownerUid'],
+          'ownerName': b['ownerName'],
+          'createdByUid': actorUid,
+          'createdAt': now,
+          'seenBy': <String>[],
+        });
+      }
+      return ChunkOutcome(
+        complete: complete,
+        printed: pending.length,
+        reprints: reprints,
+        conflicts: const [],
+        confirmedBefore: confirmed.length,
+        statusBefore: statusBefore,
+        cardCount: itemKeys.length,
+      );
+    }, timeout: _timeout);
+  }
+
+  @override
+  Future<void> addReasons(String batchId, Map<String, String> added) {
+    return _db.runTransaction((tx) async {
+      final ref = _batch(batchId);
+      final snap = await tx.get(ref);
+      final reasons = Map<String, dynamic>.from(
+        snap.data()?['reasons'] as Map? ?? {},
+      );
+      final fresh = {
+        for (final e in added.entries)
+          if (!reasons.containsKey(e.key)) e.key: e.value.trim(),
+      };
+      if (fresh.isEmpty) return;
+      // FieldPath : une clé de carte peut contenir un « . ».
+      final data = <Object, Object?>{
+        for (final e in fresh.entries) FieldPath(['reasons', e.key]): e.value,
+        'reprintCount': reasons.length + fresh.length,
+        'updatedAt': FieldValue.serverTimestamp(),
+      };
+      tx.update(ref, data);
+    }, timeout: _timeout);
+  }
+
+  @override
+  Future<String?> readStatus(String batchId) async {
+    final snap = await _batch(
+      batchId,
+    ).get(const GetOptions(source: Source.server));
+    return snap.data()?['status'] as String?;
+  }
+
+  @override
+  Future<bool> publishFinalReport(String batchId, {required String actorUid}) {
+    return _db.runTransaction((tx) async {
+      final reportRef = _db.collection('reports').doc('${batchId}_final');
+      final existing = await tx.get(reportRef);
+      if (existing.exists) return false;
+      final batch = (await tx.get(_batch(batchId))).data();
+      if (batch == null) throw const BatchException('Lot introuvable.');
+      tx.set(reportRef, {
+        'batchId': batchId,
+        'kind': 'final',
+        'ownerUid': batch['ownerUid'],
+        'ownerName': batch['ownerName'],
+        'createdByUid': actorUid,
+        'createdAt': FieldValue.serverTimestamp(),
+        'seenBy': <String>[],
+      });
+      return true;
+    }, timeout: _timeout);
+  }
+
+  @override
+  Future<void> recordDuplication({
+    required int copies,
+    required String uid,
+    required String username,
+  }) {
+    final eventRef = _db.collection('duplication_events').doc();
+    // Transaction (et non écriture simple) : échoue hors ligne au lieu
+    // d'être mise en file, pour ne jamais générer de PDF non tracé.
+    return _db.runTransaction((tx) async {
+      tx.set(eventRef, {
+        'operatorUid': uid,
+        'operatorName': username,
+        'copies': copies,
+        'createdAt': FieldValue.serverTimestamp(),
+      });
+      tx.set(_db.collection('activity_feed').doc(), {
+        'userId': uid,
+        'username': username,
+        'action': 'Duplication',
+        'details': "Generation de PDF avec $copies copies d'une carte.",
+        'count': copies,
+        'timestamp': FieldValue.serverTimestamp(),
+        'refId': eventRef.id,
+      });
+    }, timeout: _timeout);
+  }
+
+  @override
+  Future<void> logImpression({
+    required String batchId,
+    required int count,
+    required String uid,
+    required String username,
+  }) async {
+    await _db.collection('activity_feed').add({
+      'userId': uid,
+      'username': username,
+      'action': 'Impression',
+      'details': 'Lot $batchId confirme : $count carte(s).',
+      'count': count,
+      'timestamp': FieldValue.serverTimestamp(),
+      'refId': batchId,
+    });
+  }
+}

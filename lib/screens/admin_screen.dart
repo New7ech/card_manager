@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import '../core/services/database_service.dart';
+import '../core/services/retention_service.dart';
 import '../core/services/auth_service.dart';
 import '../core/services/role_policy.dart';
 import 'admin_history_tab.dart';
@@ -50,6 +51,13 @@ class AdminScreen extends StatefulWidget {
 }
 
 class _AdminScreenState extends State<AdminScreen> {
+  @override
+  void initState() {
+    super.initState();
+    // Rétention (4 mois) : purge faite par l'app d'un admin, sans serveur.
+    RetentionService.instance.purgeExpiredOncePerSession();
+  }
+
   void _showSnackBar(String message, {bool isError = false}) {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
@@ -174,7 +182,7 @@ class _AdminScreenState extends State<AdminScreen> {
       return;
     }
 
-    // Le journal Firestore 'Modif Role' est écrit par la Cloud Function.
+    // Le journal Firestore 'Modif Role' est écrit dans la transaction du changement.
     await DatabaseService.instance.logActivity(
       AuthService.instance.currentUser?.username ?? 'admin',
       'Modif Role',
@@ -332,9 +340,6 @@ class _AdminScreenState extends State<AdminScreen> {
   }
 
   Widget _buildDashboardTab() {
-    final primaryColor = Theme.of(context).colorScheme.primary;
-    final secondaryColor = Theme.of(context).colorScheme.secondary;
-
     return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
       stream: _usersCollection.snapshots(),
       builder: (context, snapshot) {
@@ -354,136 +359,165 @@ class _AdminScreenState extends State<AdminScreen> {
           return const Center(child: CircularProgressIndicator());
         }
 
-        final dashboardStats = _dashboardStatsFromUsers(snapshot.data!.docs);
-        final activeUsers = dashboardStats.activeUsers;
-        final classifiedCards = dashboardStats.classifiedCards;
-        final confirmedPrints = dashboardStats.confirmedPrints;
-        final reprints = dashboardStats.reprints;
-        final duplicatedCards = dashboardStats.duplicatedCards;
-        final ocrCards = dashboardStats.ocrCards;
-        final topClassifiers = dashboardStats.topClassifiers;
-        final activeSubtitle = activeUsers > 1
-            ? '$activeUsers utilisateurs actifs'
-            : '$activeUsers utilisateur actif';
-
-        return RefreshIndicator(
-          onRefresh: () async {
-            if (mounted) {
-              setState(() {});
-            }
-          },
-          child: ListView(
-            physics: const AlwaysScrollableScrollPhysics(),
-            padding: EdgeInsets.zero,
-            children: [
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.fromLTRB(24, 28, 24, 32),
-                decoration: BoxDecoration(
-                  gradient: LinearGradient(
-                    colors: [
-                      primaryColor.withValues(alpha: 0.9),
-                      primaryColor.withValues(alpha: 0.7),
-                      const Color(0xFF0F172A), // Sleek slate dark blue
-                    ],
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
+        // Impressions et duplications : calculées à partir des lots confirmés
+        // et du journal (4 derniers mois, rétention), jamais de compteurs
+        // modifiables par les appareils.
+        final users = snapshot.data!.docs;
+        return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+          stream: FirebaseFirestore.instance
+              .collection('batches')
+              .where('status', isEqualTo: 'impression_confirmee')
+              .snapshots(),
+          builder: (context, batchSnapshot) =>
+              StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
+                stream: FirebaseFirestore.instance
+                    .collection('duplication_events')
+                    .snapshots(),
+                builder: (context, dupSnapshot) => _buildDashboardBody(
+                  _dashboardStats(
+                    users,
+                    batchSnapshot.data?.docs ?? const [],
+                    dupSnapshot.data?.docs ?? const [],
                   ),
                 ),
-                child: Row(
-                  children: [
-                    Container(
-                      width: 54,
-                      height: 54,
-                      decoration: BoxDecoration(
-                        color: Colors.white.withValues(alpha: 0.16),
-                        borderRadius: BorderRadius.circular(16),
-                        border: Border.all(
-                          color: Colors.white.withValues(alpha: 0.22),
-                        ),
-                      ),
-                      child: const Icon(
-                        Icons.dashboard_rounded,
-                        color: Colors.white,
-                        size: 30,
-                      ),
-                    ),
-                    const SizedBox(width: 16),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          const Text(
-                            'Tableau de bord',
-                            style: TextStyle(
-                              color: Colors.white,
-                              fontSize: 26,
-                              fontWeight: FontWeight.bold,
-                            ),
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                            activeSubtitle,
-                            style: const TextStyle(
-                              color: Colors.white70,
-                              fontSize: 14,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
               ),
-              Padding(
-                padding: const EdgeInsets.all(16),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    _buildKpiGrid(
-                      activeUsers: activeUsers,
-                      classifiedCards: classifiedCards,
-                      confirmedPrints: confirmedPrints,
-                      reprints: reprints,
-                      ocrCards: ocrCards,
-                      duplicatedCards: duplicatedCards,
-                      primary: primaryColor,
-                      secondary: secondaryColor,
-                    ),
-                    const SizedBox(height: 24),
-                    _buildDashboardSectionTitle('🏆 Top classeurs'),
-                    const SizedBox(height: 12),
-                    if (topClassifiers.isEmpty)
-                      _buildEmptyDashboardState(
-                        Icons.leaderboard_outlined,
-                        'Aucune carte classee pour le moment.',
-                      )
-                    else
-                      ...topClassifiers
-                          .take(5)
-                          .toList()
-                          .asMap()
-                          .entries
-                          .map(
-                            (entry) =>
-                                _buildTopClassifierTile(entry.key, entry.value),
-                          ),
-                    const SizedBox(height: 24),
-                    _buildDashboardSectionTitle('Activité récente'),
-                    const SizedBox(height: 12),
-                    _buildRecentActivitiesSection(),
-                  ],
-                ),
-              ),
-            ],
-          ),
         );
       },
     );
   }
 
-  _DashboardUserStats _dashboardStatsFromUsers(
+  Widget _buildDashboardBody(_DashboardUserStats dashboardStats) {
+    final primaryColor = Theme.of(context).colorScheme.primary;
+    final secondaryColor = Theme.of(context).colorScheme.secondary;
+    final activeUsers = dashboardStats.activeUsers;
+    final classifiedCards = dashboardStats.classifiedCards;
+    final confirmedPrints = dashboardStats.confirmedPrints;
+    final reprints = dashboardStats.reprints;
+    final duplicatedCards = dashboardStats.duplicatedCards;
+    final ocrCards = dashboardStats.ocrCards;
+    final topClassifiers = dashboardStats.topClassifiers;
+    final activeSubtitle = activeUsers > 1
+        ? '$activeUsers utilisateurs actifs'
+        : '$activeUsers utilisateur actif';
+
+    return RefreshIndicator(
+      onRefresh: () async {
+        if (mounted) {
+          setState(() {});
+        }
+      },
+      child: ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: EdgeInsets.zero,
+        children: [
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.fromLTRB(24, 28, 24, 32),
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                colors: [
+                  primaryColor.withValues(alpha: 0.9),
+                  primaryColor.withValues(alpha: 0.7),
+                  const Color(0xFF0F172A), // Sleek slate dark blue
+                ],
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+              ),
+            ),
+            child: Row(
+              children: [
+                Container(
+                  width: 54,
+                  height: 54,
+                  decoration: BoxDecoration(
+                    color: Colors.white.withValues(alpha: 0.16),
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(
+                      color: Colors.white.withValues(alpha: 0.22),
+                    ),
+                  ),
+                  child: const Icon(
+                    Icons.dashboard_rounded,
+                    color: Colors.white,
+                    size: 30,
+                  ),
+                ),
+                const SizedBox(width: 16),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'Tableau de bord',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: 26,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        activeSubtitle,
+                        style: const TextStyle(
+                          color: Colors.white70,
+                          fontSize: 14,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _buildKpiGrid(
+                  activeUsers: activeUsers,
+                  classifiedCards: classifiedCards,
+                  confirmedPrints: confirmedPrints,
+                  reprints: reprints,
+                  ocrCards: ocrCards,
+                  duplicatedCards: duplicatedCards,
+                  primary: primaryColor,
+                  secondary: secondaryColor,
+                ),
+                const SizedBox(height: 24),
+                _buildDashboardSectionTitle('🏆 Top classeurs'),
+                const SizedBox(height: 12),
+                if (topClassifiers.isEmpty)
+                  _buildEmptyDashboardState(
+                    Icons.leaderboard_outlined,
+                    'Aucune carte classee pour le moment.',
+                  )
+                else
+                  ...topClassifiers
+                      .take(5)
+                      .toList()
+                      .asMap()
+                      .entries
+                      .map(
+                        (entry) =>
+                            _buildTopClassifierTile(entry.key, entry.value),
+                      ),
+                const SizedBox(height: 24),
+                _buildDashboardSectionTitle('Activité récente'),
+                const SizedBox(height: 12),
+                _buildRecentActivitiesSection(),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  _DashboardUserStats _dashboardStats(
     Iterable<QueryDocumentSnapshot<Map<String, dynamic>>> docs,
+    Iterable<QueryDocumentSnapshot<Map<String, dynamic>>> confirmedBatches,
+    Iterable<QueryDocumentSnapshot<Map<String, dynamic>>> duplications,
   ) {
     var activeUsers = 0;
     var classifiedCards = 0;
@@ -500,22 +534,26 @@ class _AdminScreenState extends State<AdminScreen> {
       }
 
       // `classement` : ancien compteur (PDF générés avant le contrôle des
-      // réimpressions), gelé. Les impressions confirmées font désormais foi.
+      // réimpressions), gelé.
       classifiedCards += _readUserStat(data, 'classement');
-      final confirmed = _readUserStat(data, 'impressionsConfirmees');
-      confirmedPrints += confirmed;
-      reprints += _readUserStat(data, 'reimpressions');
-      duplicatedCards += _readUserStat(data, 'duplication');
       ocrCards += _readUserStat(data, 'ocr');
-
-      if (confirmed > 0) {
-        topClassifiers.add(
-          MapEntry(data['username']?.toString() ?? 'Utilisateur', confirmed),
-        );
-      }
     }
 
-    topClassifiers.sort((a, b) => b.value.compareTo(a.value));
+    final byOperator = <String, int>{};
+    for (final doc in confirmedBatches) {
+      final data = doc.data();
+      final cards = _readInt(data['cardCount']);
+      confirmedPrints += cards;
+      reprints += _readInt(data['reprintCount']);
+      final owner = data['ownerName']?.toString() ?? 'Utilisateur';
+      byOperator[owner] = (byOperator[owner] ?? 0) + cards;
+    }
+    for (final doc in duplications) {
+      duplicatedCards += _readInt(doc.data()['copies']);
+    }
+    topClassifiers
+      ..addAll(byOperator.entries)
+      ..sort((a, b) => b.value.compareTo(a.value));
 
     return _DashboardUserStats(
       activeUsers: activeUsers,
@@ -636,13 +674,13 @@ class _AdminScreenState extends State<AdminScreen> {
           _buildKpiCard(
             icon: Icons.verified_rounded,
             value: confirmedPrints.toString(),
-            label: 'Impressions confirmées',
+            label: 'Impressions confirmées (4 mois)',
             color: secondary,
           ),
           _buildKpiCard(
             icon: Icons.replay_rounded,
             value: reprints.toString(),
-            label: 'Réimpressions',
+            label: 'Réimpressions (4 mois)',
             color: Colors.red.shade700,
           ),
           _buildKpiCard(
@@ -660,7 +698,7 @@ class _AdminScreenState extends State<AdminScreen> {
           _buildKpiCard(
             icon: Icons.copy_all_rounded,
             value: duplicatedCards.toString(),
-            label: 'Copies generees',
+            label: 'Copies generees (4 mois)',
             color: Colors.orange.shade700,
           ),
         ];
