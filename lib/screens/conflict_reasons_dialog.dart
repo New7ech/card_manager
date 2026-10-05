@@ -9,14 +9,40 @@ import '../core/services/card_identifier.dart';
 Future<Map<String, String>?> askConflictReasons(
   BuildContext context,
   List<String> conflictKeys,
-) async {
-  final controllers = {
-    for (final key in conflictKeys) key: TextEditingController(),
-  };
-  final ok = await showDialog<bool>(
+) {
+  return showDialog<Map<String, String>>(
     context: context,
     barrierDismissible: false,
-    builder: (ctx) => AlertDialog(
+    builder: (_) => _ConflictReasonsDialog(conflictKeys: conflictKeys),
+  );
+}
+
+class _ConflictReasonsDialog extends StatefulWidget {
+  final List<String> conflictKeys;
+
+  const _ConflictReasonsDialog({required this.conflictKeys});
+
+  @override
+  State<_ConflictReasonsDialog> createState() => _ConflictReasonsDialogState();
+}
+
+class _ConflictReasonsDialogState extends State<_ConflictReasonsDialog> {
+  // Libérés seulement quand la fenêtre a quitté l'écran (voir reason_dialog).
+  late final Map<String, TextEditingController> _controllers = {
+    for (final key in widget.conflictKeys) key: TextEditingController(),
+  };
+
+  @override
+  void dispose() {
+    for (final controller in _controllers.values) {
+      controller.dispose();
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
       title: const Text('Cartes imprimees entre-temps'),
       content: SingleChildScrollView(
         child: Column(
@@ -29,7 +55,7 @@ Future<Map<String, String>?> askConflictReasons(
               'chacune afin de terminer.',
             ),
             const SizedBox(height: 12),
-            for (final entry in controllers.entries)
+            for (final entry in _controllers.entries)
               TextField(
                 controller: entry.value,
                 maxLength: 200,
@@ -42,20 +68,17 @@ Future<Map<String, String>?> askConflictReasons(
       ),
       actions: [
         TextButton(
-          onPressed: () => Navigator.pop(ctx, false),
+          onPressed: () => Navigator.pop(context),
           child: const Text('Plus tard'),
         ),
         ElevatedButton(
-          onPressed: () => Navigator.pop(ctx, true),
+          onPressed: () => Navigator.pop(context, {
+            for (final entry in _controllers.entries)
+              entry.key: entry.value.text.trim(),
+          }),
           child: const Text('Valider'),
         ),
       ],
-    ),
-  );
-  final reasons = <String, String>{};
-  for (final entry in controllers.entries) {
-    reasons[entry.key] = entry.value.text.trim();
-    entry.value.dispose();
+    );
   }
-  return ok == true ? reasons : null;
 }

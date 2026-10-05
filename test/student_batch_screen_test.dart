@@ -207,4 +207,37 @@ void main() {
     expect(find.textContaining('Deja imprimee 2 fois'), findsOneWidget);
     expect(submitButton(tester).onPressed, isNull, reason: 'decision requise');
   });
+
+  testWidgets("reimpression : saisir le motif et valider ne plante pas", (
+    tester,
+  ) async {
+    final history = PrintHistoryService.withReader(
+      (key) async => key == 'matricule_ETU-0002'
+          ? {
+              'printCount': 1,
+              'lastPrintedAt': Timestamp.fromDate(DateTime(2026, 9, 1)),
+              'lastPrintedByName': 'jean_martin',
+            }
+          : null,
+    );
+    await pumpScreen(tester, history);
+    await enterMatricules(tester);
+    await tester.tap(find.text('Verifier'));
+    await tester.pump();
+    await tester.pump();
+
+    final button = find.text('Reimprimer (motif)');
+    await tester.ensureVisible(button);
+    await tester.pumpAndSettle();
+    await tester.tap(button);
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField).last, 'Carte perdue');
+    await tester.tap(find.text('Valider'));
+    // Fermeture complète de la fenêtre (animation comprise).
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
+    expect(find.textContaining('Reimpression : Carte perdue'), findsOneWidget);
+    expect(submitButton(tester).onPressed, isNotNull);
+  });
 }

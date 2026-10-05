@@ -7,6 +7,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 
 import 'conflict_reasons_dialog.dart';
+import 'reason_dialog.dart';
 
 import '../core/services/auth_service.dart';
 import '../core/services/batch_service.dart';
@@ -247,32 +248,11 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
   // ── Décisions ───────────────────────────────────────────────────────────
 
   Future<void> _askReprintReason(int index) async {
-    final controller = TextEditingController();
-    final reason = await showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Motif de reimpression'),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          maxLength: 200,
-          decoration: const InputDecoration(
-            hintText: 'Ex : carte perdue, erreur d\'impression...',
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Annuler'),
-          ),
-          ElevatedButton(
-            onPressed: () => Navigator.pop(ctx, controller.text),
-            child: const Text('Valider'),
-          ),
-        ],
-      ),
+    final reason = await askReason(
+      context,
+      title: 'Motif de reimpression',
+      hint: "Ex : carte perdue, erreur d'impression...",
     );
-    controller.dispose();
     if (reason == null) return;
     final error = _draft!.decide(
       index,
@@ -540,31 +520,13 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
   }
 
   Future<void> _cancelBatch() async {
-    final controller = TextEditingController();
-    final reason = await showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Annuler le lot'),
-        content: TextField(
-          controller: controller,
-          maxLength: 200,
-          decoration: const InputDecoration(
-            hintText: "Motif d'annulation (facultatif)",
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Retour'),
-          ),
-          ElevatedButton(
-            onPressed: () => Navigator.pop(ctx, controller.text),
-            child: const Text('Annuler le lot'),
-          ),
-        ],
-      ),
+    final reason = await askReason(
+      context,
+      title: 'Annuler le lot',
+      hint: "Motif d'annulation (facultatif)",
+      cancelLabel: 'Retour',
+      confirmLabel: 'Annuler le lot',
     );
-    controller.dispose();
     if (reason == null) return;
     if (_batchId == null) {
       // Brouillon jamais envoyé au serveur : rien à tracer.
