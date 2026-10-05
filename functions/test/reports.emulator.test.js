@@ -188,3 +188,20 @@ test('retention : detail purge apres 4 mois, trace minimale de la carte conserve
   assert.ok((await db.doc('print_events/recent').get()).exists);
   assert.equal((await db.collection('activity_feed').get()).size, 0);
 });
+
+test('audit des roles (lecture seule) : comptes sans acces et admins actifs', async () => {
+  const { auditRoles } = require('../scripts/audit-roles');
+  await db.doc('users/sansRole').set({ username: 'sara_benali', status: 'active' });
+  await db.doc('users/inconnu').set({ username: 'x', role: 'superadmin', status: 'active' });
+  const before = (await db.collection('users').get()).docs.map((d) => [d.id, d.data()]);
+
+  const report = await auditRoles(db);
+  assert.equal(report.total, 5);
+  assert.equal(report.adminsActifs, 1);
+  assert.deepEqual(report.sansAcces.map((u) => u.uid).sort(), ['inconnu', 'sansRole']);
+  assert.equal(report.parRole.absent, 1);
+
+  // Aucune écriture.
+  const after = (await db.collection('users').get()).docs.map((d) => [d.id, d.data()]);
+  assert.deepEqual(after, before);
+});
