@@ -37,8 +37,8 @@ void main() {
 
     test("rapport final publie par l'operateur, une seule fois", () async {
       AuthService.instance.setCurrentUserForTest(_user('user'));
-      expect(await service.sendReport('lot-1'), contains('transmis'));
-      expect(await service.sendReport('lot-1'), contains('aucun doublon'));
+      expect(await service.sendReport('lot-1'), 'Rapport envoye.');
+      expect(await service.sendReport('lot-1'), 'Rapport deja envoye.');
       expect(backend.reports, {'lot-1_final'});
     });
 

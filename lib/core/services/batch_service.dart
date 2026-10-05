@@ -282,8 +282,8 @@ class BatchService {
       () => _backend.publishFinalReport(batchId, actorUid: _me().uid),
     );
     return created
-        ? 'Rapport transmis aux administrateurs.'
-        : 'Rapport deja transmis : aucun doublon.';
+        ? 'Rapport envoye.'
+        : 'Rapport deja envoye.';
   }
 
   /// « Classer carte de visite » : trace la duplication avant de générer le

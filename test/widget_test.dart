@@ -56,7 +56,8 @@ void main() {
   testWidgets('user : uniquement carte d\'etudiant', (tester) async {
     await _pumpMenu(tester, 'user');
     expect(find.text(_etudiant), findsOneWidget);
-    for (final label in [_visite, _doublons, _ocr]) {
+    expect(find.text(_ocr), findsOneWidget);
+    for (final label in [_visite, _doublons]) {
       expect(find.text(label), findsNothing, reason: label);
     }
     expect(find.byTooltip('Administration'), findsNothing);

@@ -25,7 +25,7 @@ Outil interne utilisé par des employés pour :
 - Dupliquer une carte unique en N copies pour impression (action **Duplication**, « Classer carte de
   visite », rôle `imprimerie` ou `admin`), chaque duplication étant tracée dans Firestore.
 - Scanner un PDF multi-pages via OCR natif Android pour en extraire les cartes/noms
-  (action **OCR**, zone Maintenance admin).
+  (action **OCR**, « Scanner PDF de cartes », rôles `user` et `admin`).
 - Informer les administrateurs : rapport d'audit créé automatiquement à chaque impression
   confirmée, rapport final publié par l'opérateur ; lus et partagés depuis l'application.
 
@@ -62,7 +62,7 @@ lib/
 │   ├── database_service.dart    # DatabaseService.instance — logs/stats JSON locaux, ActivityLog
 │   ├── telegram_service.dart    # TelegramService.instance — purge du token local des anciennes versions
 │   ├── hash_service.dart        # Déduplication d'images par hash
-│   ├── pdf_service.dart         # Génération des planches PDF (mention du lot entre les colonnes)
+│   ├── pdf_service.dart         # Génération des planches PDF (traçabilité du lot dans les propriétés du fichier)
 │   └── file_service.dart
 ├── screens/            # Écrans (StatefulWidget), pas de séparation domain/data/presentation :
 │   ├── login_screen.dart / register_screen.dart
@@ -128,9 +128,9 @@ explicite. Une version Blaze (Cloud Functions + Telegram automatique) existe dan
 
 | Rôle | Menu | Actions (`AppAction`) |
 |---|---|---|
-| `admin` | « Classer carte d'étudiant », « Classer carte de visite », zone **Maintenance** (Nettoyer les doublons, Scanner PDF OCR), panneau admin | toutes |
+| `admin` | « Classer carte d'étudiant », « Scanner PDF de cartes », « Classer carte de visite », zone **Maintenance** (Nettoyer les doublons), panneau admin | toutes |
 | `imprimerie` | « Classer carte de visite » | `classerCarteVisite` (duplication) |
-| `user` | « Classer carte d'étudiant », « Mes lots en cours » | `classerCarteEtudiant` |
+| `user` | « Classer carte d'étudiant », « Mes lots en cours », « Scanner PDF de cartes » | `classerCarteEtudiant`, `scannerPdf` |
 
 - La même matrice est appliquée à deux endroits, à garder synchronisés :
   `lib/core/services/role_policy.dart` et `firestore.rules`.
@@ -143,8 +143,8 @@ explicite. Une version Blaze (Cloud Functions + Telegram automatique) existe dan
   admin et échoue) et écrit l'entrée `Modif Role` dans `activity_feed`. Les règles refusent toute
   modification de son propre rôle et tout rôle inconnu : il reste donc toujours au moins un admin.
 - Règles Firestore : aucun droit pour un compte non `active` ; le propriétaire ne peut modifier
-  que `email`, `provider`, `lastLoginAt`, `updatedAt` (et `stats.ocr` pour un admin, seul
-  compteur encore tenu par le client) ; un admin ne modifie que `status`, `role` et la remise à
+  que `email`, `provider`, `lastLoginAt`, `updatedAt` (et `stats.ocr` pour un `user`/`admin`,
+  seul compteur encore tenu par le client) ; un admin ne modifie que `status`, `role` et la remise à
   zéro des `stats` d'un **autre** compte ; aucune suppression physique de profil.
 
 ## 🪪 Identification des cartes et historique central
@@ -182,6 +182,9 @@ Le client écrit les lots via `BatchService` → `FirestoreBatchBackend` (transa
 `confirmChunkOk`). Document : `ownerUid`, `ownerName`, `status`, `items` (détail des cartes, y
 compris retirées), `itemKeys` (cartes à imprimer), `reasons` (clé → motif de réimpression),
 `cardCount`, `reprintCount`, `removedCount`, `confirmedKeys`, `confirmedCount`, dates serveur.
+Les transactions lisent le lot (ou le rapport final) **avant** de le créer : les règles autorisent
+donc la lecture d'un document inexistant (`resource == null`), qui ne révèle rien. Les tests de
+`firestore_tests/batches.test.js` reproduisent ces transactions telles que l'app les exécute.
 
 | De | Vers | Qui |
 |---|---|---|
@@ -207,7 +210,9 @@ compris retirées), `itemKeys` (cartes à imprimer), `reasons` (clé → motif d
   `reports/{batchId}_audit` dans la même transaction (exigé par les règles).
 - Journaux `print_events` et `duplication_events` en ajout seul : aucune modification ; suppression
   par un admin seulement après 4 mois.
-- Le PDF porte dans l'espace entre les colonnes la mention « Lot <id> · date · opérateur · page ».
+- Traçabilité du PDF : « Lot <id> - date - opérateur » est enregistré dans les **propriétés** du
+  fichier (titre/sujet), jamais imprimé sur la planche ; l'empreinte SHA-256 du PDF est enregistrée
+  dans le lot (`pdfSha256`).
 - Un lot enregistré/envoyé peut être confirmé (ou repris) plus tard depuis « Mes lots en cours ».
 - « Classer carte de visite » appelle `BatchService.recordDuplication` **avant** de générer le PDF :
   transaction `duplication_events` + `activity_feed` `'Duplication'` (refus hors ligne).
@@ -239,7 +244,7 @@ Le journal local enregistre `'Classement'` (count = cartes confirmées) à la co
 
 Côté Firestore (`activity_feed`, champ optionnel `refId`), les règles n'acceptent que :
 `'Impression'` (lot confirmé référencé, `count` = `cardCount` du lot), `'Duplication'`
-(`count` = copies de l'événement référencé), `'OCR'` (admin), et les actions d'administration
+(`count` = copies de l'événement référencé), `'OCR'` (`user`/`admin`), et les actions d'administration
 `'Blocage'`, `'Deblocage'`, `'Suppression'`, `'Reinitialisation Stats'`, `'Modif Role'` (admin,
 `count == null`, via `AuthService.logAdminActionToFirestore` ou la transaction de changement de
 rôle). Horodatage serveur obligatoire ; ajout seul.

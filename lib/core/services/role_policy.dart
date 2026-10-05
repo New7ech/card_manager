@@ -30,7 +30,10 @@ enum AppAction {
   /// « Classer carte de visite » : duplication d'une carte en N exemplaires.
   classerCarteVisite,
 
-  /// Zone de maintenance : nettoyage des doublons, OCR isolé.
+  /// « Scanner PDF de cartes » : extraction OCR des noms depuis un PDF.
+  scannerPdf,
+
+  /// Zone de maintenance : nettoyage des doublons.
   maintenance,
 
   /// Panneau d'administration : utilisateurs, rôles, destinataires, historiques.
@@ -57,11 +60,12 @@ class RolePolicy {
     AppRole.admin: {
       AppAction.classerCarteEtudiant,
       AppAction.classerCarteVisite,
+      AppAction.scannerPdf,
       AppAction.maintenance,
       AppAction.administration,
     },
     AppRole.imprimerie: {AppAction.classerCarteVisite},
-    AppRole.user: {AppAction.classerCarteEtudiant},
+    AppRole.user: {AppAction.classerCarteEtudiant, AppAction.scannerPdf},
   };
 
   /// Vrai si le rôle brut [rawRole] autorise [action]. Rôle inconnu = refus.

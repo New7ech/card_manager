@@ -68,10 +68,44 @@ async function move(uid, batchId, to, extra = {}) {
   return db(uid).doc(`batches/${batchId}`).update({ status: to, updatedAt: ST(), ...extra });
 }
 
+/**
+ * Validation comme FirestoreBatchBackend.submit : transaction qui LIT
+ * d'abord le lot (inexistant) puis le crée.
+ */
+async function submitLot(uid, batchId, items) {
+  const client = db(uid);
+  return client.runTransaction(async (tx) => {
+    const ref = client.doc(`batches/${batchId}`);
+    const snap = await tx.get(ref);
+    if (snap.exists) throw new Error('lot deja existant');
+    tx.set(ref, batchDoc(uid, items));
+  });
+}
+
+/** Rapport final comme FirestoreBatchBackend.publishFinalReport. */
+async function publishFinal(uid, batchId) {
+  const client = db(uid);
+  return client.runTransaction(async (tx) => {
+    const reportRef = client.doc(`reports/${batchId}_final`);
+    if ((await tx.get(reportRef)).exists) return false;
+    const b = (await tx.get(client.doc(`batches/${batchId}`))).data();
+    tx.set(reportRef, {
+      batchId,
+      kind: 'final',
+      ownerUid: b.ownerUid,
+      ownerName: b.ownerName,
+      createdByUid: uid,
+      createdAt: ST(),
+      seenBy: [],
+    });
+    return true;
+  });
+}
+
 /** Lot validé puis « envoyé à l'imprimerie », prêt à être confirmé. */
 async function readyLot(uid, items) {
   const batchId = newBatchId();
-  await assertSucceeds(db(uid).doc(`batches/${batchId}`).set(batchDoc(uid, items)));
+  await assertSucceeds(submitLot(uid, batchId, items));
   await assertSucceeds(move(uid, batchId, 'pdf_prepare', { pdfSha256: 'a'.repeat(64) }));
   await assertSucceeds(move(uid, batchId, 'envoye_imprimerie'));
   return batchId;
@@ -205,6 +239,19 @@ beforeEach(async () => {
 });
 
 describe('lot : validation (brouillon -> controle)', () => {
+  test("validation par un user, comme l'app (transaction avec lecture prealable)", async () => {
+    await assertSucceeds(submitLot('user1', newBatchId(), newCards('ETU-0110')));
+    await assertSucceeds(submitLot('admin1', newBatchId(), newCards('ETU-0111')));
+  });
+
+  test("lecture d'un lot inexistant : permise, mais pas celle du lot d'un autre", async () => {
+    await assertSucceeds(db('user1').doc(`batches/${newBatchId()}`).get());
+    const id = newBatchId();
+    await submitLot('user2', id, newCards('ETU-0112'));
+    await assertFails(db('user1').doc(`batches/${id}`).get());
+    await assertFails(db('imp1').doc(`batches/${newBatchId()}`).get());
+  });
+
   test('lot valide accepte', async () => {
     await assertSucceeds(
       db('user1').doc(`batches/${newBatchId()}`).set(batchDoc('user1', newCards('ETU-0100', 'ETU-0101'))),
@@ -390,6 +437,13 @@ describe('rapports internes', () => {
     createdByUid: uid,
     createdAt: ST(),
     seenBy: [],
+  });
+
+  test("rapport final via transaction (comme l'app) : publie une fois", async () => {
+    const id = await readyLot('user1', newCards('ETU-0610'));
+    await confirmAll('user1', id);
+    assert.equal(await publishFinal('user1', id), true);
+    assert.equal(await publishFinal('user1', id), false);
   });
 
   test('rapport final : une seule fois, par le proprietaire, lot termine', async () => {

@@ -29,6 +29,7 @@ service cloud.firestore {
     function canClasserEtudiant() { return isActive() && myRole() in ['admin', 'user']; }
     function canClasserVisite() { return isActive() && myRole() in ['admin', 'imprimerie']; }
     function canMaintenance() { return isAdmin(); }
+    function canScannerPdf() { return isActive() && myRole() in ['admin', 'user']; }
 
     function isOwner(userId) { return isSignedIn() && request.auth.uid == userId; }
 
@@ -67,7 +68,7 @@ service cloud.firestore {
         && counterOk('duplication', false)
         && counterOk('impressionsConfirmees', false)
         && counterOk('reimpressions', false)
-        && counterOk('ocr', canMaintenance());
+        && counterOk('ocr', canScannerPdf());
     }
 
     function isOwnerProfileUpdate(userId) {
@@ -220,7 +221,12 @@ service cloud.firestore {
     }
 
     match /batches/{batchId} {
-      allow get, list: if isAdmin()
+      // `resource == null` : lecture d'un lot pas encore créé (transaction
+      // de validation) ; elle ne révèle rien.
+      allow get: if isAdmin()
+        || (canClasserEtudiant()
+            && (resource == null || resource.data.ownerUid == request.auth.uid));
+      allow list: if isAdmin()
         || (canClasserEtudiant() && resource.data.ownerUid == request.auth.uid);
       allow create: if canClasserEtudiant()
         && batchId.matches('^[A-Za-z0-9]{20}$')
@@ -353,7 +359,10 @@ service cloud.firestore {
     // Lus par les admins dans l'application, qui peuvent les partager.
 
     match /reports/{reportId} {
-      allow get, list: if isAdmin()
+      // `resource == null` : vérifier qu'un rapport final n'existe pas encore.
+      allow get: if isAdmin()
+        || (isActive() && (resource == null || resource.data.ownerUid == request.auth.uid));
+      allow list: if isAdmin()
         || (isActive() && resource.data.ownerUid == request.auth.uid);
       allow create: if request.resource.data.keys().hasOnly([
              'batchId', 'kind', 'ownerUid', 'ownerName', 'createdByUid', 'createdAt', 'seenBy'])
@@ -380,7 +389,7 @@ service cloud.firestore {
     // ── activity_feed ────────────────────────────────────────────────────
 
     function feedActionOk(action, count, refId) {
-      return (action == 'OCR' && canMaintenance() && count is int && count >= 0)
+      return (action == 'OCR' && canScannerPdf() && count is int && count >= 0)
         || (action in ['Blocage', 'Deblocage', 'Suppression', 'Reinitialisation Stats', 'Modif Role']
             && isAdmin() && count == null)
         || (action == 'Duplication' && canClasserVisite() && refId is string

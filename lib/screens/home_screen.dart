@@ -432,7 +432,7 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
   static const _ocrChannel = MethodChannel('com.cardmanager.card_manager/ocr');
 
   Future<void> _handleOcr() async {
-    if (!_ensureAllowed(AppAction.maintenance)) return;
+    if (!_ensureAllowed(AppAction.scannerPdf)) return;
     try {
       final String? jsonString = await _ocrChannel.invokeMethod('startOcrScan');
       if (jsonString != null) {
@@ -794,8 +794,8 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
 
   // ── Widgets de construction ──────────────────────────────────────────────
 
-  // Menu filtré par rôle (voir RolePolicy) : admin = étudiant + visite +
-  // maintenance ; imprimerie = visite ; user = étudiant ; sinon aucun accès.
+  // Menu filtré par rôle (voir RolePolicy) : admin = tout ; imprimerie =
+  // visite ; user = étudiant + scanner PDF ; sinon aucun accès.
   List<Widget> _buildMenuForRole() {
     final role = AuthService.instance.currentUser?.role;
     if (AppRole.tryParse(role) == null) {
@@ -829,6 +829,18 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
         ),
       );
     }
+    if (RolePolicy.can(role, AppAction.scannerPdf)) {
+      addCard(
+        _buildActionCard(
+          title: 'Scanner PDF de cartes',
+          subtitle:
+              'Extrait automatiquement les noms et prénoms depuis un PDF.',
+          icon: Icons.document_scanner_rounded,
+          color: Colors.purple.shade600,
+          onTap: _handleOcr,
+        ),
+      );
+    }
     if (RolePolicy.can(role, AppAction.classerCarteVisite)) {
       addCard(
         _buildActionCard(
@@ -852,16 +864,6 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
           icon: Icons.cleaning_services_rounded,
           color: Colors.green.shade600,
           onTap: _handleDoublons,
-        ),
-      );
-      addCard(
-        _buildActionCard(
-          title: 'Scanner PDF de cartes',
-          subtitle:
-              'Extrait automatiquement les noms et prénoms depuis un PDF.',
-          icon: Icons.document_scanner_rounded,
-          color: Colors.purple.shade600,
-          onTap: _handleOcr,
         ),
       );
     }

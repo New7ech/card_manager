@@ -342,13 +342,13 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
     });
   }
 
-  String _marginLabel() {
+  String _traceInfo() {
     final now = DateTime.now();
     final date =
         '${now.day.toString().padLeft(2, '0')}/'
         '${now.month.toString().padLeft(2, '0')}/${now.year}';
     final operator = AuthService.instance.currentUser?.username ?? 'inconnu';
-    return 'Lot ${_batchId!} · $date · $operator';
+    return 'Lot ${_batchId!} - $date - $operator';
   }
 
   Future<void> _preparePdf() async {
@@ -359,7 +359,7 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
       final pdfFile = await PdfService.generateCardGridPdf(
         files,
         '${dir.path}/lot_${_batchId}_${DateTime.now().millisecondsSinceEpoch}.pdf',
-        marginLabel: _marginLabel(),
+        traceInfo: _traceInfo(),
       );
       final digest = sha256.convert(await pdfFile.readAsBytes()).toString();
       await _batches.transition(
@@ -481,8 +481,7 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
     );
     _showSnackBar(
       'Impression confirmee : ${confirmed.printed} carte(s), '
-      "${confirmed.reprints} reimpression(s). Rapport d'audit transmis aux "
-      'administrateurs.',
+      '${confirmed.reprints} reimpression(s).',
     );
   }
 

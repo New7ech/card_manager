@@ -320,8 +320,8 @@ void main() {
     test('rapport final : une seule publication, sans doublon', () async {
       final id = await readyLot(_draft(['ETU-0001']));
       await service.confirm(id, BatchStatus.envoyeImprimerie);
-      expect(await service.sendReport(id), contains('transmis'));
-      expect(await service.sendReport(id), contains('aucun doublon'));
+      expect(await service.sendReport(id), 'Rapport envoye.');
+      expect(await service.sendReport(id), 'Rapport deja envoye.');
     });
   });
 }

@@ -18,11 +18,12 @@ void main() {
       'admin': {
         AppAction.classerCarteEtudiant,
         AppAction.classerCarteVisite,
+        AppAction.scannerPdf,
         AppAction.maintenance,
         AppAction.administration,
       },
       'imprimerie': {AppAction.classerCarteVisite},
-      'user': {AppAction.classerCarteEtudiant},
+      'user': {AppAction.classerCarteEtudiant, AppAction.scannerPdf},
     };
 
     expected.forEach((role, allowed) {
@@ -61,6 +62,7 @@ void main() {
     test('user : etudiant oui, visite/maintenance/admin non', () {
       AuthService.instance.setCurrentUserForTest(_user('user'));
       AuthService.instance.requirePermission(AppAction.classerCarteEtudiant);
+      AuthService.instance.requirePermission(AppAction.scannerPdf);
       for (final action in [
         AppAction.classerCarteVisite,
         AppAction.maintenance,
@@ -78,6 +80,7 @@ void main() {
       AuthService.instance.requirePermission(AppAction.classerCarteVisite);
       for (final action in [
         AppAction.classerCarteEtudiant,
+        AppAction.scannerPdf,
         AppAction.maintenance,
         AppAction.administration,
       ]) {

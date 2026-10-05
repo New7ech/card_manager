@@ -206,9 +206,10 @@ describe('users : compteurs', () => {
     }
   });
 
-  test('OCR de maintenance : compte par un admin uniquement', async () => {
+  test('OCR (scanner PDF) : compte par un admin ou un user, pas l\'imprimerie', async () => {
     await assertSucceeds(db('admin1').doc('users/admin1').update(bump('ocr')));
-    await assertFails(db('user1').doc('users/user1').update(bump('ocr')));
+    await assertSucceeds(db('user1').doc('users/user1').update(bump('ocr')));
+    await assertFails(db('imp1').doc('users/imp1').update(bump('ocr')));
   });
 
   test('sans role ou role inconnu : aucun compteur', async () => {
@@ -273,10 +274,11 @@ describe('activity_feed', () => {
     );
   });
 
-  test('actions admin et OCR de maintenance : admin uniquement', async () => {
+  test('actions admin : admin uniquement ; OCR : admin et user', async () => {
     await assertSucceeds(db('admin1').collection('activity_feed').add(entry('admin1', 'Blocage', null)));
     await assertSucceeds(db('admin1').collection('activity_feed').add(entry('admin1', 'OCR', 3)));
-    await assertFails(db('user1').collection('activity_feed').add(entry('user1', 'OCR', 3)));
+    await assertSucceeds(db('user1').collection('activity_feed').add(entry('user1', 'OCR', 3)));
+    await assertFails(db('imp1').collection('activity_feed').add(entry('imp1', 'OCR', 3)));
   });
 
   test('actions admin (dont Modif Role) interdites aux autres roles', async () => {
