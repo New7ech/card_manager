@@ -1,0 +1,203 @@
+# Guide de tests et de mise à jour
+
+Ce guide permet de préparer une démonstration, tester une version et diffuser
+une mise à jour de Card Manager sans oublier les étapes importantes.
+
+## Règle essentielle : pas de données réelles pendant les tests
+
+Ne jamais utiliser de vraies cartes d'étudiants, de vraies photos, de vrais
+noms ou des identifiants de production dans une démonstration ou une recette.
+Les tests doivent utiliser uniquement des données fictives et un environnement
+Firebase de test lorsque cela est possible.
+
+Créer localement un dossier `test_data` (il ne doit pas forcément être ajouté à
+Git) avec :
+
+- entre 5 et 10 images de cartes fictives lisibles ;
+- deux copies strictement identiques d'une image, pour le test de déduplication ;
+- un PDF propre contenant plusieurs cartes fictives, pour le test OCR ;
+- un PDF flou, penché ou partiellement lisible, pour vérifier les cas d'échec ;
+- éventuellement une image dans un format différent pris en charge par
+  l'application, par exemple PNG ou WEBP.
+
+Exemples de noms fictifs : **Amina Diallo**, **Jean Martin**, **Fatou Ndiaye**
+et **Sara Benali**. Ces noms ne doivent correspondre à aucune personne réelle
+de l'établissement.
+
+Créer également au minimum trois comptes de test : un administrateur et deux
+utilisateurs standards. Ne jamais diffuser leurs mots de passe.
+
+## Environnements Firebase
+
+Pour éviter tout risque sur les vrais comptes, séparer les environnements :
+
+| Environnement | Usage | Données autorisées |
+| --- | --- | --- |
+| Test | Développement, essais et démonstrations | Comptes et cartes fictifs uniquement |
+| Production | Application réellement utilisée | Comptes réels et statistiques de production |
+
+La configuration Firebase utilisée par Android se trouve dans
+`android/app/google-services.json`. Avant de tester contre un autre projet
+Firebase, conserver une copie sûre de la configuration de production et
+télécharger la configuration du projet de test. À terme, il est préférable de
+mettre en place des variantes Android (`test` et `production`) afin d'éviter
+tout remplacement manuel.
+
+## Vérifications avant une livraison
+
+Exécuter ces commandes depuis la racine du projet :
+
+```powershell
+flutter pub get
+flutter analyze
+flutter test
+flutter build apk --release
+```
+
+Après la génération, installer l'APK sur au moins un téléphone Android et
+vérifier manuellement :
+
+- l'inscription, la connexion et la déconnexion ;
+- le classement de plusieurs cartes et l'ouverture du PDF A4 généré ;
+- la détection et le déplacement des doublons ;
+- la duplication d'une carte avec différents nombres de copies ;
+- la lecture OCR d'un PDF lisible et le signalement des cartes non reconnues ;
+- l'affichage des statistiques dans le panneau administrateur ;
+- le blocage d'un compte de test et sa déconnexion automatique ;
+- l'envoi Telegram, uniquement avec un bot et un groupe de test si cette
+  intégration est activée.
+
+Une version ne doit pas être distribuée si une régression bloque l'un de ces
+parcours principaux.
+
+## Numéro de version
+
+Avant chaque mise à jour, modifier le champ `version` dans `pubspec.yaml`.
+
+```yaml
+version: 1.0.0+1
+```
+
+Exemple après une correction :
+
+```yaml
+version: 1.0.1+2
+```
+
+Le premier nombre (`1.0.1`) est la version visible par les utilisateurs. Le
+nombre situé après `+` est le numéro technique Android : il doit être augmenté
+à chaque diffusion, sinon Android refusera l'installation comme mise à jour.
+
+## Signature Android : à ne jamais perdre
+
+Une APK de production doit être signée avec la même clé à chaque publication.
+Cette clé permet à Android de reconnaître qu'une nouvelle APK est bien une mise
+à jour de l'application existante.
+
+Le projet lit les informations de signature depuis `android/key.properties`.
+Ce fichier et les fichiers de clé sont déjà exclus de Git : ils ne doivent
+jamais être commités, envoyés dans un groupe ou placés dans un dépôt public.
+
+À créer une seule fois, puis à sauvegarder dans un emplacement chiffré et
+réservé au propriétaire :
+
+```powershell
+keytool -genkeypair -v -keystore card_manager_release.keystore -alias cardmanager -keyalg RSA -keysize 2048 -validity 10000
+```
+
+Créer ensuite `android/key.properties` avec les valeurs correspondant à cette
+clé, sans les publier :
+
+```properties
+storePassword=VOTRE_MOT_DE_PASSE
+keyPassword=VOTRE_MOT_DE_PASSE
+keyAlias=cardmanager
+storeFile=../card_manager_release.keystore
+```
+
+> La perte de la clé ou de ses mots de passe peut empêcher la publication de
+> futures mises à jour de l'application déjà installée. Conserver une copie de
+> secours hors du dépôt, par exemple dans un gestionnaire de mots de passe et
+> un coffre-fort chiffré.
+
+## Diffuser une mise à jour par APK
+
+Pour une diffusion interne, générer l'APK :
+
+```powershell
+flutter build apk --release
+```
+
+Le fichier est normalement créé ici :
+
+```text
+build\app\outputs\flutter-apk\app-release.apk
+```
+
+Avant de l'envoyer aux utilisateurs :
+
+1. Vérifier que le numéro de version a augmenté.
+2. Installer l'APK sur le téléphone du propriétaire et refaire les tests
+   essentiels.
+3. Renommer le fichier avec la version, par exemple
+   `card-manager-1.0.1.apk`.
+4. Déposer l'APK dans un emplacement interne maîtrisé, comme Google Drive,
+   SharePoint ou un canal Telegram interne.
+5. Communiquer le lien, la version, les nouveautés et la date limite de mise à
+   jour aux utilisateurs.
+
+Si l'APK utilise le même identifiant d'application, la même clé de signature et
+un numéro technique supérieur, Android l'installe par-dessus la version
+existante. Les données locales sont normalement conservées sur le même
+téléphone ; les PDF et journaux importants doivent néanmoins être sauvegardés
+avant une mise à jour importante.
+
+Cette distribution par APK ne prévient pas automatiquement les utilisateurs.
+Il faut donc leur transmettre l'information et le lien de téléchargement.
+
+## Évolution vers le Google Play Store
+
+Pour gérer des mises à jour plus facilement, une publication ultérieure sur le
+Google Play Store est recommandée. Le fichier à préparer est alors un App
+Bundle :
+
+```powershell
+flutter build appbundle --release
+```
+
+Le fichier généré est généralement :
+
+```text
+build\app\outputs\bundle\release\app-release.aab
+```
+
+Procédure conseillée :
+
+1. Créer le compte développeur Google Play du propriétaire.
+2. Créer la fiche de l'application dans la Play Console.
+3. Publier d'abord la version dans le canal de **test interne**.
+4. Ajouter quelques testeurs et recueillir leurs retours.
+5. Corriger les problèmes éventuels, puis publier en production.
+
+Le Play Store peut alors proposer les mises à jour aux utilisateurs et simplifie
+la gestion des versions. La même clé de signature doit toujours être protégée.
+
+## Données et mises à jour en temps réel
+
+Les comptes, rôles, statuts et statistiques partagées sont stockés dans
+Firestore. Les modifications réalisées depuis le panneau administrateur sont
+visibles en temps réel : par exemple, un utilisateur bloqué est déconnecté par
+l'application.
+
+Les PDF générés et le journal détaillé restent principalement sur l'appareil.
+Ils ne constituent pas une sauvegarde centralisée : en cas de changement de
+téléphone ou de désinstallation, exporter les fichiers importants au préalable.
+
+## Journal de livraison
+
+Après chaque publication, compléter ce tableau dans cette page ou dans un
+outil de suivi interne :
+
+| Version | Date | Changements principaux | Testé par | Diffusion |
+| --- | --- | --- | --- | --- |
+| 1.0.0+1 | À compléter | Première version | À compléter | À compléter |

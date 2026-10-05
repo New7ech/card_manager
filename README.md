@@ -1,17 +1,33 @@
-# card_manager
+# Card Manager
 
-A new Flutter project.
+Application Flutter interne pour scanner, classer, dédupliquer et imprimer des
+cartes physiques, notamment des cartes d'étudiants.
 
-## Getting Started
+Les fonctionnalités principales sont :
 
-This project is a starting point for a Flutter application.
+- classement d'images en planche PDF A4, avec détection des doublons ;
+- nettoyage des doublons dans un dossier ;
+- duplication d'une carte pour impression ;
+- lecture OCR de PDF de cartes sur Android ;
+- comptes, rôles et statistiques partagées via Firebase ;
+- notifications Telegram optionnelles.
 
-A few resources to get you started if this is your first Flutter project:
+## Documentation d'exploitation
 
-- [Learn Flutter](https://docs.flutter.dev/get-started/learn-flutter)
-- [Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Flutter learning resources](https://docs.flutter.dev/reference/learning-resources)
+Avant une démonstration, une recette ou une mise à jour de l'application,
+consulter [le guide de tests et de mise à jour](docs/MISE_A_JOUR_ET_TESTS.md).
+Il décrit les données fictives à préparer, les vérifications à réaliser, la
+génération d'un APK signé et la diffusion aux utilisateurs.
 
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+## Commandes utiles
+
+```powershell
+flutter pub get
+flutter analyze
+flutter test
+flutter run
+flutter build apk --release
+```
+Publie les règles, si ce n'est pas déjà fait : firebase deploy --only firestore:rules,firestore:indexes.
+Recompile : flutter build apk --release.
+Installe le nouveau app-release.apk sur les téléphones.
