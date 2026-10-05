@@ -2,8 +2,9 @@
 
 **Projet :** card_manager — Scan, classement et export de cartes physiques
 **Dépôt :** https://github.com/New7ech/card_manager
-**Statut :** Actions métier locales/offline ; comptes, rôles et statuts partagés via Firebase ;
-Cloud Functions (formule Blaze) pour les écritures sensibles (rôles)
+**Statut :** Brouillons locaux/offline ; comptes, rôles, historique des impressions et lots dans
+Firebase ; Cloud Functions (formule Blaze) pour toutes les écritures sensibles (rôles, lots,
+journal d'impression, rapports, rétention)
 **SDK Dart requis :** `^3.11.4` (voir `pubspec.yaml` — source de vérité en cas de doute)
 
 > Ce fichier est lu par les agents de codage IA (OpenAI Codex, Google Antigravity, Claude Code via
@@ -32,10 +33,9 @@ Outil interne utilisé par des employés pour :
 | Domaine | Détail |
 |---|---|
 | State management | **Aucun package dédié.** `StatefulWidget` + `setState()` partout. Ne pas introduire Riverpod, Provider, Bloc ou GetX sans demande explicite — ce serait un changement d'architecture majeur non sollicité. |
-| Persistance | Journal d'activité détaillé **100% local** dans `app_db.json` (chemin via `path_provider` → `getApplicationSupportDirectory()`), lu/écrit par `DatabaseService` (singleton `.instance`). Les profils utilisateurs et les statistiques multi-utilisateurs du tableau de bord sont dans Firestore (`users/{uid}`, `users/{uid}.stats`, `activity_feed`). Pas de Hive, pas de SQLite. |
+| Persistance | Journal d'activité détaillé **100% local** dans `app_db.json` (chemin via `path_provider` → `getApplicationSupportDirectory()`), lu/écrit par `DatabaseService` (singleton `.instance`). Brouillon de lot local `brouillon_lot_etudiant.json` (`StudentDraftStore`). Firestore : `users`, `cards`, `batches`, `print_events`, `duplication_events`, `report_recipients`, `report_dispatches`, `activity_feed` (index dans `firestore.indexes.json`). Pas de Hive, pas de SQLite. |
 | Authentification | Firebase Auth via `AuthService` (singleton `.instance`) : Email/Password avec email synthétique déterministe `${username.trim().toLowerCase()}@cardmanager.internal`, et connexion Google via `google_sign_in`. La session est restaurée par Firebase Auth (`currentUser` / `authStateChanges()`), sans expiration 24h maison. |
-| Cloud / backend | Firebase est utilisé pour Auth + Firestore des comptes/rôles/statuts et des agrégats d'activité du tableau de bord (`users/{uid}.stats`, `activity_feed`). Cloud Functions (`functions/`, Node 22, appelées via le package `cloud_functions`) pour les écritures que le client ne doit pas faire lui-même : `setUserRole`, `submitBatch`,
-`transitionBatch`, `confirmBatch`, `recordDuplication`, `sendReport`, et les déclencheurs `onBatchConfirmed`, `onUserCreated`, `purgeRetention` (quotidien). Pas d'API REST propre à l'app. Telegram Bot API appelée **uniquement par les Cloud Functions** (token dans Secret Manager : `TELEGRAM_BOT_TOKEN`) ; l'application n'appelle plus jamais Telegram. |
+| Cloud / backend | Firebase est utilisé pour Auth + Firestore des comptes/rôles/statuts et des agrégats d'activité du tableau de bord (`users/{uid}.stats`, `activity_feed`). Cloud Functions (`functions/`, Node 22, appelées via le package `cloud_functions`) pour les écritures que le client ne doit pas faire lui-même : `setUserRole`, `submitBatch`, `transitionBatch`, `confirmBatch`, `recordDuplication`, `sendReport`, et les déclencheurs `onBatchConfirmed`, `onUserCreated`, `purgeRetention` (quotidien). Pas d'API REST propre à l'app. Telegram Bot API appelée **uniquement par les Cloud Functions** (token dans Secret Manager : `TELEGRAM_BOT_TOKEN`) ; l'application n'appelle plus jamais Telegram. |
 | OCR | Pont natif Android via `MethodChannel('com.cardmanager.card_manager/ocr')` (traitement Kotlin + Tesseract côté natif, hors du code Dart). |
 | PDF | Packages `pdf` (génération) + `pdfx` (rendu/preview). |
 | Sélection de fichiers | `image_picker`, `file_picker`. |
@@ -101,9 +101,11 @@ explicite.
   - `status` : `'active'` | `'blocked'` | `'deleted'`
   - `provider` optionnel (ex. `'google.com'`)
   - `createdAt` : `FieldValue.serverTimestamp()`
-- Le mot de passe n'est jamais stocké dans `app_db.json` ; Firebase Auth le gère côté serveur.
-- `DatabaseService.User` reste utilisé comme modèle applicatif léger dans l'UI, mais les comptes ne
-  sont plus la source de vérité du JSON local.
+- Aucun mot de passe n'est stocké sur l'appareil ; Firebase Auth le gère côté serveur. `bcrypt` et
+  les comptes locaux ont été retirés : au démarrage, `DatabaseService.init` réécrit un ancien
+  `app_db.json` sans sa clé `users` (hachages bcrypt), en conservant journaux et statistiques.
+- `DatabaseService.User` (`id`, `username`, `role`, `status`, `createdAt`) n'est qu'un modèle
+  applicatif léger pour l'UI ; la source de vérité est Firestore `users/{uid}`.
 - Le premier administrateur est promu manuellement depuis la console Firebase en éditant le champ
   `role` du document Firestore `users/{uid}` à `'admin'` ; il n'existe plus d'écran dédié de
   configuration initiale.
@@ -136,10 +138,11 @@ explicite.
   pas soi-même, rôle valide, dernier admin actif jamais rétrogradé, entrée `Modif Role` dans
   `activity_feed` écrite par le serveur).
 - Règles Firestore : aucun droit pour un compte non `active` ; le propriétaire ne peut modifier
-  que `email`, `provider`, `lastLoginAt`, `updatedAt` et augmenter les compteurs `stats` de ses
-  propres actions ; un admin ne modifie que `status` / remise à zéro des `stats` d'un **autre**
-  compte ; aucune suppression physique de profil ; `activity_feed` en ajout seul, horodatage
-  serveur obligatoire, action limitée au rôle.
+  que `email`, `provider`, `lastLoginAt`, `updatedAt` (et `stats.ocr` pour un admin, seul
+  compteur encore tenu par le client) ; un admin ne modifie que `status` / remise à zéro des
+  `stats` d'un **autre** compte ; aucune suppression physique de profil ; `activity_feed` en
+  ajout seul, horodatage serveur obligatoire, actions client limitées aux actions admin et à
+  l'OCR (les autres sont écrites par les Cloud Functions).
 
 ## 🪪 Identification des cartes et historique central
 
@@ -148,7 +151,7 @@ explicite.
   n'est lu). Nom + prénom ne servent **jamais** de clé.
 - Historique central Firestore `cards/{type_valeurEncodée}` (ex. `matricule_ETU-0001`) :
   `printCount`, `firstPrintedAt`, `lastPrintedAt`, `lastPrintedByUid`, `lastPrintedByName`,
-  `lastBatchId`. Aucun nom d'étudiant. Lecture par clé pour `user`/`admin`, listing admin seul,
+  `lastBatchId`, `hasOperator` (repère de purge). Aucun nom d'étudiant. Lecture par clé pour `user`/`admin`, listing admin seul,
   **aucune écriture client** (écrit uniquement par la confirmation côté serveur).
 - Avant tout PDF, `PrintHistoryService.fetch` lit l'historique avec `Source.server` : hors ligne
   ou en cas d'échec partiel, rien n'est déclaré « inédit » et la suite est bloquée.
@@ -182,6 +185,9 @@ interdisent toute écriture client sur `batches`, `print_events`, `duplication_e
   journal en ajout seul, non modifiable par aucun client.
 - Le PDF porte dans l'espace entre les colonnes la mention « Lot <id> · date · opérateur · page ».
 - Un lot enregistré/envoyé peut être confirmé plus tard depuis « Mes lots en cours ».
+- Les décisions `pending_approval` sont refusées tant qu'aucun circuit d'approbation n'est activé.
+- « Classer carte de visite » appelle `recordDuplication` **avant** de générer le PDF
+  (`duplication_events`, `stats.duplication`, `activity_feed` écrits par le serveur).
 
 ## 📴 Hors ligne
 
@@ -201,9 +207,6 @@ interdisent toute écriture client sur `batches`, `print_events`, `duplication_e
 - Idempotence de la première validation : l'app génère l'identifiant du lot (20 caractères) et le
   transmet à `submitBatch`, qui crée le lot sous cet identifiant ; une nouvelle tentative ou une
   resynchronisation retrouve le même lot au lieu d'en créer un second.
-- Les décisions `pending_approval` sont refusées tant qu'aucun circuit d'approbation n'est activé.
-- « Classer carte de visite » appelle `recordDuplication` **avant** de générer le PDF
-  (`duplication_events`, `stats.duplication`, `activity_feed` écrits par le serveur).
 
 ## 📊 Journal d'activité (`ActivityLog`)
 
@@ -228,13 +231,14 @@ n'augmente plus et reste affiché comme « ancien compteur » ; le tableau de bo
 `stats.impressionsConfirmees`.
 Les entrées créées avant l'ajout de `count` ont `count == null` et sont exclues des totaux agrégés.
 Un admin peut remettre a zero les champs `stats.classement`, `stats.duplication`, `stats.ocr`,
-`stats.impressionsConfirmees` et `stats.reimpressions` d'un utilisateur depuis le panneau utilisateurs ; cette remise a zero ne supprime jamais
-l'historique `activity_feed`.
+`stats.impressionsConfirmees` et `stats.reimpressions` d'un utilisateur depuis le panneau
+utilisateurs ; cette remise a zero ne supprime jamais l'historique `activity_feed`.
 
 Actions connues : `'Connexion'`, `'Deconnexion'`, `'Echec Connexion'`, `'Blocage'`, `'Deblocage'`, `'Inscription'`,
 `'Modif Role'`, `'Suppression'`, `'Reinitialisation Stats'`, `'Classement'` (journal local : cartes
 d'un lot confirmé), `'Impression'` (Firestore : lot confirmé), `'Duplication'` (copies générées),
-`'OCR'` (cartes scannées).
+`'OCR'` (cartes scannées), `'Echec Rapport'` (Firestore : rapport non envoyé), `'Config Rapports'`
+(journal local : destinataires modifiés).
 
 ## 📨 Rapports et rétention
 

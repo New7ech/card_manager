@@ -7,7 +7,6 @@ User _user(String role, {String status = 'active', String id = 'uid-test'}) =>
     User(
       id: id,
       username: 'compte_fictif',
-      passwordHash: '',
       role: role,
       status: status,
       createdAt: DateTime(2026),

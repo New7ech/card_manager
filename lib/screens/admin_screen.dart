@@ -1015,7 +1015,6 @@ class _AdminScreenState extends State<AdminScreen> {
     return User(
       id: doc.id,
       username: data['username']?.toString() ?? 'Utilisateur',
-      passwordHash: '',
       role: data['role']?.toString() ?? '',
       status: data['status']?.toString() ?? '',
       createdAt: _readFirestoreDate(data['createdAt']),

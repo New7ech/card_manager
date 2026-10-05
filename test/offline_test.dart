@@ -43,7 +43,6 @@ void main() {
       User(
         id: 'uid-user',
         username: 'amina_diallo',
-        passwordHash: '',
         role: 'user',
         status: 'active',
         createdAt: DateTime(2026),

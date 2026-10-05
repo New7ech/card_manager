@@ -333,7 +333,6 @@ class AuthService {
       final user = User(
         id: firebaseUser.uid,
         username: trimmedUsername,
-        passwordHash: '',
         role: '',
         status: 'active',
         createdAt: now,
@@ -559,7 +558,6 @@ class AuthService {
         user: User(
           id: firebaseUser.uid,
           username: profileUsername,
-          passwordHash: '',
           role: '',
           status: 'active',
           createdAt: DateTime.now(),
@@ -638,7 +636,6 @@ class AuthService {
     return User(
       id: uid,
       username: username,
-      passwordHash: '',
       role: (data['role'] as String?) ?? '',
       status: (data['status'] as String?) ?? '',
       createdAt: _readCreatedAt(data['createdAt']),

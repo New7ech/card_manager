@@ -17,7 +17,6 @@ import 'package:flutter_test/flutter_test.dart';
 User _user(String role) => User(
   id: 'uid-test',
   username: 'compte_fictif',
-  passwordHash: '',
   role: role,
   status: 'active',
   createdAt: DateTime(2026),
