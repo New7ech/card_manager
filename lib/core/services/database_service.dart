@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:path_provider/path_provider.dart';
 
 /// Profil applicatif léger (source de vérité : Firebase Auth + Firestore
@@ -147,6 +148,11 @@ class DatabaseService {
 
   Future<void> init() async {
     if (_isInitialized) return;
+    // Version web : aucun fichier local, le journal reste en mémoire.
+    if (kIsWeb) {
+      _isInitialized = true;
+      return;
+    }
     try {
       final file = await _getDbFile();
       if (await file.exists()) {
@@ -183,6 +189,7 @@ class DatabaseService {
   }
 
   Future<void> save() async {
+    if (kIsWeb) return;
     final file = await _getDbFile();
     final data = {
       'logs': _logs.map((l) => l.toJson()).toList(),

@@ -3,6 +3,7 @@
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:cross_file/cross_file.dart';
 import 'package:card_manager/core/services/auth_service.dart';
 import 'package:card_manager/core/services/batch_service.dart';
 import 'package:card_manager/core/services/batch_state.dart';
@@ -171,7 +172,7 @@ void main() {
     await pump(
       tester,
       StudentBatchScreen(
-        files: files,
+        files: files.map((f) => XFile(f.path)).toList(),
         historyService: _offlineHistory,
         batchService: _offlineBatches(),
         draftStore: memory,
@@ -278,7 +279,7 @@ void main() {
       await pump(
         tester,
         StudentBatchScreen(
-          files: files,
+          files: files.map((f) => XFile(f.path)).toList(),
           historyService: PrintHistoryService.withReader((_) async => null),
           batchService: _offlineBatches(),
           draftStore: memory,
@@ -348,7 +349,7 @@ void main() {
       await pump(
         tester,
         StudentBatchScreen(
-          files: files,
+          files: files.map((f) => XFile(f.path)).toList(),
           historyService: PrintHistoryService.withReader((_) async => null),
           batchService: BatchService(backend),
           draftStore: memory,

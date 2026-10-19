@@ -404,17 +404,30 @@ class AuthService {
 
   Future<AuthResult> signInWithGoogle() async {
     try {
-      final googleUser = await _googleSignIn.signIn();
-      if (googleUser == null) {
-        return AuthResult(success: false, message: 'Connexion Google annulee.');
-      }
+      final firebase_auth.UserCredential userCredential;
+      GoogleSignInAccount? googleUser;
+      if (kIsWeb) {
+        // Version web : fenêtre Google ouverte par Firebase Auth, sans
+        // identifiant client à configurer dans web/index.html.
+        userCredential = await _auth.signInWithPopup(
+          firebase_auth.GoogleAuthProvider()..addScope('email'),
+        );
+      } else {
+        googleUser = await _googleSignIn.signIn();
+        if (googleUser == null) {
+          return AuthResult(
+            success: false,
+            message: 'Connexion Google annulee.',
+          );
+        }
 
-      final googleAuth = await googleUser.authentication;
-      final credential = firebase_auth.GoogleAuthProvider.credential(
-        accessToken: googleAuth.accessToken,
-        idToken: googleAuth.idToken,
-      );
-      final userCredential = await _auth.signInWithCredential(credential);
+        final googleAuth = await googleUser.authentication;
+        final credential = firebase_auth.GoogleAuthProvider.credential(
+          accessToken: googleAuth.accessToken,
+          idToken: googleAuth.idToken,
+        );
+        userCredential = await _auth.signInWithCredential(credential);
+      }
       final firebaseUser = userCredential.user;
 
       if (firebaseUser == null) {
@@ -450,7 +463,7 @@ class AuthService {
       return AuthResult(success: false, message: _googleErrorMessage(e));
     } on _ProfileException catch (e) {
       await _auth.signOut().catchError((_) {});
-      await _googleSignIn.signOut().catchError((_) => null);
+      if (!kIsWeb) await _googleSignIn.signOut().catchError((_) => null);
       _setCurrentUser(null);
       return AuthResult(success: false, message: e.message);
     } on PlatformException catch (e) {
@@ -534,7 +547,7 @@ class AuthService {
     }
     _setCurrentUser(null);
     await _auth.signOut();
-    await _googleSignIn.signOut();
+    if (!kIsWeb) await _googleSignIn.signOut();
   }
 
   Future<User?> checkSession() async {
@@ -634,14 +647,14 @@ class AuthService {
 
   String _googleUsername(
     firebase_auth.User firebaseUser,
-    GoogleSignInAccount googleUser,
+    GoogleSignInAccount? googleUser,
   ) {
-    final displayName = firebaseUser.displayName ?? googleUser.displayName;
+    final displayName = firebaseUser.displayName ?? googleUser?.displayName;
     if (displayName != null && displayName.trim().isNotEmpty) {
       return displayName.trim();
     }
 
-    final email = firebaseUser.email ?? googleUser.email;
+    final email = firebaseUser.email ?? googleUser?.email ?? '';
     return email.split('@').first;
   }
 

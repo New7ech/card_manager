@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 
+import 'package:cross_file/cross_file.dart';
 import 'package:card_manager/core/services/auth_service.dart';
 import 'package:card_manager/core/services/batch_service.dart';
 import 'package:card_manager/core/services/database_service.dart';
@@ -62,7 +63,7 @@ void main() {
       await tester.pumpWidget(
         MaterialApp(
           home: StudentBatchScreen(
-            files: files,
+            files: files.map((f) => XFile(f.path)).toList(),
             historyService: history,
             batchService: batches,
             draftStore: MemoryDraftStore(),

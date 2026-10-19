@@ -31,7 +31,9 @@ enum CardDecision {
 }
 
 class BatchCard {
-  final String sourcePath;
+  /// Chemin de l'image ; mis à jour si le fichier est rangé dans le dossier
+  /// « deja_imprimee » (carte déjà imprimée retirée du lot).
+  String sourcePath;
 
   /// Matricule saisi (facultatif) ; vide = identifiant automatique.
   String identifierInput = '';
@@ -162,6 +164,15 @@ class StudentBatchDraft {
     card.reason = decision == CardDecision.reimprimer ? trimmed : '';
     return null;
   }
+
+  /// Cartes déjà imprimées que l'opérateur a retirées du lot : leurs images
+  /// sont rangées dans le dossier « deja_imprimee » avant la validation.
+  List<BatchCard> get removedAlreadyPrinted => cards
+      .where(
+        (card) =>
+            card.isRemoved && card.historyStatus == HistoryStatus.dejaImprimee,
+      )
+      .toList();
 
   /// Cartes qui figureront dans le PDF.
   List<BatchCard> get cardsToPrint =>

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
@@ -74,7 +75,13 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
 
   // Affiche un bottom sheet pour choisir galerie ou dossier,
   // puis retourne la liste de fichiers sélectionnés.
-  Future<List<File>?> _pickImages({bool singleOnly = false}) async {
+  /// [realFolder] : comme le nettoyage des doublons, demande « Accès à tous
+  /// les fichiers » et lit le vrai dossier (chemins réels), pour pouvoir
+  /// ranger ensuite les cartes déjà imprimées à côté des originaux.
+  Future<List<XFile>?> _pickImages({
+    bool singleOnly = false,
+    bool realFolder = false,
+  }) async {
     final choice = await showModalBottomSheet<String>(
       context: context,
       shape: const RoundedRectangleBorder(
@@ -87,14 +94,38 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
     if (choice == 'gallery') {
       if (singleOnly) {
         final image = await _picker.pickImage(source: ImageSource.gallery);
-        return image == null ? null : [File(image.path)];
+        return image == null ? null : [image];
       } else {
         final images = await _picker.pickMultiImage();
-        return images.isEmpty ? null : images.map((x) => File(x.path)).toList();
+        return images.isEmpty ? null : images;
       }
     } else {
       try {
-        final files = await FileService.pickImagesFromFolder();
+        final List<XFile>? files;
+        if (realFolder && !kIsWeb) {
+          final access = await _requestFullStorageAccess(
+            'pour ranger automatiquement les cartes deja imprimees retirees '
+            'du lot dans un dossier « ${StudentBatchScreen.alreadyPrintedFolder} » '
+            'a cote des originaux.\n\n'
+            'Sans cette permission, elles seront seulement copiees dans un '
+            'dossier de l\'application, sans deplacer les originaux.',
+          );
+          if (access == null) return null;
+          final selection = await FileService.pickFolder(hasFullAccess: access);
+          // Les cartes déjà rangées ne sont pas réimportées.
+          files = selection?.files
+              .where(
+                (f) =>
+                    !FileService.isInFolder(
+                      f.path,
+                      StudentBatchScreen.alreadyPrintedFolder,
+                    ),
+              )
+              .map((f) => XFile(f.path))
+              .toList();
+        } else {
+          files = await FileService.pickImagesFromFolder();
+        }
         if (files == null) return null; // annulation
         if (files.isEmpty) {
           _showSnackBar(
@@ -151,7 +182,7 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
       await StudentDraftStore.instance.clear();
     }
 
-    final files = await _pickImages();
+    final files = await _pickImages(realFolder: true);
     if (files == null || !mounted) return;
     await _openStudentBatch(StudentBatchScreen(files: files));
   }
@@ -177,48 +208,59 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
     );
   }
 
+  /// Sur Android : demande MANAGE_EXTERNAL_STORAGE pour accéder aux vrais
+  /// chemins (déplacement des fichiers dans le dossier d'origine). Retourne
+  /// true si accordé, false pour continuer sans, `null` si l'utilisateur part
+  /// dans les paramètres. [why] complète « … est nécessaire ».
+  Future<bool?> _requestFullStorageAccess(String why) async {
+    if (!Platform.isAndroid) return false;
+    var status = await Permission.manageExternalStorage.status;
+    if (!status.isGranted) {
+      status = await Permission.manageExternalStorage.request();
+    }
+    if (status.isGranted) return true;
+    if (!mounted) return null;
+    // Proposer de continuer en mode limité ou d'ouvrir les paramètres.
+    final goToSettings = await showDialog<bool>(
+      context: context,
+      builder: (_) => AlertDialog(
+        title: const Text('Permission requise'),
+        content: Text(
+          'L\'autorisation "Accès à tous les fichiers" est nécessaire $why',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Continuer sans'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Ouvrir Paramètres'),
+          ),
+        ],
+      ),
+    );
+    if (goToSettings == true) {
+      await openAppSettings();
+      return null;
+    }
+    return false;
+  }
+
   Future<void> _handleDoublons() async {
     if (!_ensureAllowed(AppAction.maintenance)) return;
-    // Sur Android : demander MANAGE_EXTERNAL_STORAGE pour accéder aux vrais chemins.
-    bool hasFullAccess = false;
-    if (Platform.isAndroid) {
-      var status = await Permission.manageExternalStorage.status;
-      if (!status.isGranted) {
-        status = await Permission.manageExternalStorage.request();
-      }
-      if (!status.isGranted) {
-        if (!mounted) return;
-        // Proposer de continuer en mode limité ou d'ouvrir les paramètres.
-        final goToSettings = await showDialog<bool>(
-          context: context,
-          builder: (_) => AlertDialog(
-            title: const Text('Permission requise'),
-            content: const Text(
-              'L\'autorisation "Accès à tous les fichiers" est nécessaire '
-              'pour supprimer automatiquement les doublons.\n\n'
-              'Sans cette permission, les doublons seront seulement copiés '
-              'dans un dossier visible, sans suppression des originaux.',
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(context, false),
-                child: const Text('Continuer sans'),
-              ),
-              ElevatedButton(
-                onPressed: () => Navigator.pop(context, true),
-                child: const Text('Ouvrir Paramètres'),
-              ),
-            ],
-          ),
-        );
-        if (goToSettings == true) {
-          await openAppSettings();
-          return;
-        }
-      } else {
-        hasFullAccess = true;
-      }
+    if (kIsWeb) {
+      _showSnackBar(
+        'Nettoyage des doublons disponible sur Android uniquement.',
+      );
+      return;
     }
+    final hasFullAccess = await _requestFullStorageAccess(
+      'pour supprimer automatiquement les doublons.\n\n'
+      'Sans cette permission, les doublons seront seulement copiés '
+      'dans un dossier visible, sans suppression des originaux.',
+    );
+    if (hasFullAccess == null) return;
 
     // Sélection du dossier — retourne aussi le chemin racine pour y créer le dossier doublons.
     FolderSelection? selection;
@@ -248,7 +290,7 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
     try {
       _setLoading(true, 'Analyse de ${selection.files.length} fichier(s)…');
       final result = await HashService.processDuplicates(
-        selection.files,
+        selection.files.map((f) => XFile(f.path)).toList(),
         onProgress: (d, t) =>
             _setLoading(true, 'Empreintes : $d / $t fichiers…'),
       );
@@ -280,7 +322,7 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
       final canRemoveOriginals = !Platform.isAndroid || hasFullAccess;
 
       final moveResult = await FileService.moveDuplicatesToFolder(
-        result.duplicates,
+        result.duplicates.map((x) => File(x.path)).toList(),
         targetParent: targetParent,
         deleteOriginal: canRemoveOriginals,
       );
@@ -395,13 +437,23 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
       _setLoading(true, 'Génération du PDF ($count copies)...');
       final duplicatedList = List.generate(count, (_) => files.first);
 
-      final dir = await getApplicationDocumentsDirectory();
-      final pdfPath =
-          '${dir.path}/carte_visite_${count}x_${DateTime.now().millisecondsSinceEpoch}.pdf';
-      final pdfFile = await PdfService.generateCardGridPdf(
-        duplicatedList,
-        pdfPath,
-      );
+      final bytes = await PdfService.generateCardGridPdf(duplicatedList);
+      final fileName =
+          'carte_visite_${count}x_${DateTime.now().millisecondsSinceEpoch}.pdf';
+      final XFile pdfFile;
+      if (kIsWeb) {
+        // Navigateur : pas de dossier de l'application, PDF gardé en mémoire.
+        pdfFile = XFile.fromData(
+          bytes,
+          name: fileName,
+          mimeType: 'application/pdf',
+        );
+      } else {
+        final dir = await getApplicationDocumentsDirectory();
+        final path = '${dir.path}/$fileName';
+        await File(path).writeAsBytes(bytes);
+        pdfFile = XFile(path);
+      }
 
       _setLoading(false);
       if (!mounted) return;
@@ -433,6 +485,10 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
 
   Future<void> _handleOcr() async {
     if (!_ensureAllowed(AppAction.scannerPdf)) return;
+    if (kIsWeb) {
+      _showSnackBar('Le scanner OCR est disponible sur Android uniquement.');
+      return;
+    }
     try {
       final String? jsonString = await _ocrChannel.invokeMethod('startOcrScan');
       if (jsonString != null) {
@@ -612,7 +668,7 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
   void _showCompletionDialog({
     required String title,
     required String content,
-    required File fileToShare,
+    required XFile fileToShare,
   }) {
     showDialog(
       context: context,
@@ -625,19 +681,30 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
             onPressed: () => Navigator.pop(context),
             child: const Text('Fermer'),
           ),
-          ElevatedButton.icon(
-            icon: const Icon(Icons.share),
-            label: const Text('Partager le PDF'),
-            onPressed: () {
-              SharePlus.instance.share(
-                ShareParams(
-                  files: [XFile(fileToShare.path)],
-                  text: 'Voici mon PDF généré !',
-                ),
-              );
-              Navigator.pop(context);
-            },
-          ),
+          if (kIsWeb)
+            ElevatedButton.icon(
+              icon: const Icon(Icons.download),
+              label: const Text('Télécharger le PDF'),
+              onPressed: () {
+                // Navigateur : téléchargement (dossier Téléchargements).
+                fileToShare.saveTo(fileToShare.name);
+                Navigator.pop(context);
+              },
+            )
+          else
+            ElevatedButton.icon(
+              icon: const Icon(Icons.share),
+              label: const Text('Partager le PDF'),
+              onPressed: () {
+                SharePlus.instance.share(
+                  ShareParams(
+                    files: [fileToShare],
+                    text: 'Voici mon PDF généré !',
+                  ),
+                );
+                Navigator.pop(context);
+              },
+            ),
         ],
       ),
     );

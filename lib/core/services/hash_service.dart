@@ -1,23 +1,25 @@
-import 'dart:io';
+import 'package:cross_file/cross_file.dart';
 import 'package:crypto/crypto.dart';
 
 class HashService {
-  static Future<String> calculateMD5(File file) async {
+  static Future<String> calculateMD5(XFile file) async {
     final bytes = await file.readAsBytes();
     return md5.convert(bytes).toString();
   }
 
   /// Empreinte SHA-256 du fichier : identifiant automatique d'une carte
   /// d'étudiant (voir CardIdentifier.fromFingerprint).
-  static Future<String> calculateSha256(File file) async {
+  static Future<String> calculateSha256(XFile file) async {
     final bytes = await file.readAsBytes();
     return sha256.convert(bytes).toString();
   }
 
+  /// Fichiers lus par [XFile] : chemin local sur Android, adresse `blob:`
+  /// dans le navigateur (version web).
   /// Hash tous les fichiers en parallèle et retourne uniques + doublons.
   /// [onProgress] est appelé après chaque hash complété.
   static Future<HashResult> processDuplicates(
-    List<File> files, {
+    List<XFile> files, {
     void Function(int done, int total)? onProgress,
   }) async {
     int done = 0;
@@ -32,9 +34,9 @@ class HashService {
       }),
     );
 
-    final Map<String, File> seen = {};
-    final List<File> uniqueFiles = [];
-    final List<File> duplicates = [];
+    final Map<String, XFile> seen = {};
+    final List<XFile> uniqueFiles = [];
+    final List<XFile> duplicates = [];
 
     for (final entry in hashes) {
       if (seen.containsKey(entry.hash)) {
@@ -50,8 +52,8 @@ class HashService {
 }
 
 class HashResult {
-  final List<File> uniqueFiles;
-  final List<File> duplicates;
+  final List<XFile> uniqueFiles;
+  final List<XFile> duplicates;
 
   HashResult({required this.uniqueFiles, required this.duplicates});
 }

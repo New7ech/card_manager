@@ -217,6 +217,19 @@ donc la lecture d'un document inexistant (`resource == null`), qui ne révèle r
   généré dans le dossier privé de l'app (invisible depuis « Fichiers »), est copié à l'endroit
   choisi (ex. Téléchargements). Le lot ne passe à « enregistré localement » que si la copie a
   réussi ; « Enregistrer une copie » reste disponible jusqu'à la confirmation.
+- Cartes **déjà imprimées retirées du lot** : à « Valider le lot », avant l'appel serveur, leurs
+  images sont rangées automatiquement dans un sous-dossier `deja_imprimee`
+  (`FileService.moveFilesToFolder`, comme le tri des doublons) : déplacées à côté de l'original
+  (ordinateur, ou Android avec « Accès à tous les fichiers » pour une image de `/storage/`), sinon
+  copiées dans le stockage externe de l'app. Le chemin de la carte est mis à jour dans le
+  brouillon ; un fichier déjà présent n'est jamais écrasé. Rien sur le web. Journal local
+  `'Rangement'` (count = cartes rangées). Une carte rangée disparaît de la liste affichée (comme
+  un doublon écarté) mais reste dans `items` du lot comme carte retirée. Pour que les vrais
+  fichiers soient déplacés, l'import « Depuis un dossier » de « Classer carte d'étudiant » suit
+  la logique du nettoyage des doublons : demande « Accès à tous les fichiers »
+  (`_requestFullStorageAccess`) puis lit le vrai dossier (`FileService.pickFolder`), en ignorant
+  les fichiers déjà dans `deja_imprimee`. Une image venant de la galerie est une copie privée :
+  elle ne peut qu'être copiée.
 - Un lot enregistré/envoyé peut être confirmé (ou repris) plus tard depuis « Mes lots en cours ».
 - « Classer carte de visite » appelle `BatchService.recordDuplication` **avant** de générer le PDF :
   transaction `duplication_events` + `activity_feed` `'Duplication'` (refus hors ligne).
@@ -266,7 +279,8 @@ entrées créées avant l'ajout de `count` ont `count == null` et sont exclues d
 Actions connues : `'Connexion'`, `'Deconnexion'`, `'Echec Connexion'`, `'Blocage'`, `'Deblocage'`, `'Inscription'`,
 `'Modif Role'`, `'Suppression'`, `'Reinitialisation Stats'`, `'Classement'` (journal local : cartes
 d'un lot confirmé), `'Impression'` (Firestore : lot confirmé), `'Duplication'` (copies générées),
-`'OCR'` (cartes scannées).
+`'OCR'` (cartes scannées), `'Rangement'` (journal local : cartes déjà imprimées retirées rangées
+dans `deja_imprimee`).
 
 ## 📨 Rapports et rétention
 

@@ -281,9 +281,7 @@ class BatchService {
     final created = await _guard(
       () => _backend.publishFinalReport(batchId, actorUid: _me().uid),
     );
-    return created
-        ? 'Rapport envoye.'
-        : 'Rapport deja envoye.';
+    return created ? 'Rapport envoye.' : 'Rapport deja envoye.';
   }
 
   /// « Classer carte de visite » : trace la duplication avant de générer le

@@ -1,5 +1,7 @@
-import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
+import 'dart:ui' as ui;
+import 'package:cross_file/cross_file.dart';
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:pdfx/pdfx.dart' as pdfx;
@@ -30,13 +32,15 @@ class PdfService {
   }
 
   /// Génère un PDF en grille A4.
-  /// Images : intégrées directement.
+  /// Images : JPEG intégrés directement, autres formats réduits (voir
+  /// [_cardImage]).
   /// PDFs   : première page rendue en image via pdfx (fallback placeholder).
   /// [traceInfo] : traçabilité du lot (lot, date, opérateur), enregistrée
   /// dans les PROPRIÉTÉS du fichier (titre/sujet) et jamais imprimée.
-  static Future<File> generateCardGridPdf(
-    List<File> files,
-    String outputFilePath, {
+  /// Retourne le contenu du PDF : l'appelant l'écrit sur l'appareil ou le
+  /// propose au téléchargement (version web, sans système de fichiers).
+  static Future<Uint8List> generateCardGridPdf(
+    List<XFile> files, {
     String? traceInfo,
   }) async {
     final pdf = pw.Document(
@@ -57,34 +61,96 @@ class PdfService {
       pdf.addPage(_buildPage(widgets));
     }
 
-    final out = File(outputFilePath);
-    await out.writeAsBytes(await pdf.save());
-    return out;
+    return pdf.save();
   }
 
-  static Future<pw.Widget> _fileToWidget(File file) async {
-    final name = file.path.split(RegExp(r'[\\/]')).last;
+  static Future<pw.Widget> _fileToWidget(XFile file) async {
+    // Sur le web, le chemin est une adresse `blob:` : le vrai nom est `name`.
+    final name = file.name.isNotEmpty
+        ? file.name
+        : file.path.split(RegExp(r'[\\/]')).last;
 
-    if (FileService.isPdf(file.path)) {
+    final Uint8List bytes;
+    try {
+      bytes = await file.readAsBytes();
+    } catch (_) {
+      return _buildFilePlaceholder('IMAGE', name);
+    }
+
+    // Sur le web, le nom d'origine est perdu : on reconnaît aussi le contenu.
+    if (FileService.isPdf(name) || _isPdfData(bytes)) {
       try {
-        final imageBytes = await _renderPdfFirstPage(file.path);
-        return pw.Image(pw.MemoryImage(imageBytes), fit: pw.BoxFit.fill);
+        final imageBytes = await _renderPdfFirstPage(bytes);
+        return pw.Image(await _cardImage(imageBytes), fit: pw.BoxFit.fill);
       } catch (_) {
         return _buildFilePlaceholder('PDF', name);
       }
     }
 
     try {
-      final bytes = await file.readAsBytes();
-      return pw.Image(pw.MemoryImage(bytes), fit: pw.BoxFit.fill);
+      return pw.Image(await _cardImage(bytes), fit: pw.BoxFit.fill);
     } catch (_) {
       return _buildFilePlaceholder('IMAGE', name);
     }
   }
 
+  /// Plus grand côté d'une image sur la planche : ~300 dpi pour une carte de
+  /// 90,9 mm, largement suffisant pour l'impression.
+  static const int _maxImagePx = 1100;
+
+  static bool _isJpeg(Uint8List b) =>
+      b.length > 2 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF;
+
+  static bool _isPdfData(Uint8List b) =>
+      b.length > 4 &&
+      b[0] == 0x25 && // %PDF
+      b[1] == 0x50 &&
+      b[2] == 0x44 &&
+      b[3] == 0x46;
+
+  /// Image prête pour la planche.
+  /// - JPEG : intégré tel quel dans le PDF, sans décodage (rapide).
+  /// - Autres formats (PNG, WebP…) : la bibliothèque PDF les décoderait en
+  ///   pleine résolution en Dart pur, ce qui fige le navigateur (version web)
+  ///   et ralentit le téléphone. Ils sont donc décodés par le moteur
+  ///   graphique (accéléré) et réduits à la taille d'impression.
+  static Future<pw.ImageProvider> _cardImage(Uint8List bytes) async {
+    if (_isJpeg(bytes)) return pw.MemoryImage(bytes);
+    ui.Codec? codec;
+    ui.Image? image;
+    try {
+      final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+      codec = await ui.instantiateImageCodecWithSize(
+        buffer,
+        getTargetSize: (w, h) {
+          final longest = math.max(w, h);
+          if (longest <= _maxImagePx) return ui.TargetImageSize(width: w);
+          final scale = _maxImagePx / longest;
+          return ui.TargetImageSize(
+            width: math.max(1, (w * scale).round()),
+            height: math.max(1, (h * scale).round()),
+          );
+        },
+      );
+      image = (await codec.getNextFrame()).image;
+      final rgba = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+      return pw.RawImage(
+        bytes: rgba!.buffer.asUint8List(),
+        width: image.width,
+        height: image.height,
+      );
+    } catch (_) {
+      // Format inconnu du moteur graphique : décodage Dart en dernier recours.
+      return pw.MemoryImage(bytes);
+    } finally {
+      image?.dispose();
+      codec?.dispose();
+    }
+  }
+
   /// Rend la première page d'un PDF en PNG via pdfx (pdfium natif).
-  static Future<Uint8List> _renderPdfFirstPage(String filePath) async {
-    final document = await pdfx.PdfDocument.openFile(filePath);
+  static Future<Uint8List> _renderPdfFirstPage(Uint8List data) async {
+    final document = await pdfx.PdfDocument.openData(data);
     try {
       final page = await document.getPage(1);
       try {

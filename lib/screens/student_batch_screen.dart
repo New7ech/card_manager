@@ -2,8 +2,10 @@ import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:permission_handler/permission_handler.dart';
 import 'package:share_plus/share_plus.dart';
 
 import 'conflict_reasons_dialog.dart';
@@ -27,8 +29,9 @@ import '../core/services/student_draft_store.dart';
 /// de vie du lot (contrôlé -> PDF préparé -> enregistré / envoyé ->
 /// impression confirmée), chaque étape étant validée par le serveur.
 class StudentBatchScreen extends StatefulWidget {
-  /// Nouvelles images importées (nouveau lot).
-  final List<File> files;
+  /// Nouvelles images importées (nouveau lot). Sur le web, leur chemin est
+  /// une adresse `blob:` lisible par [XFile] pendant la session.
+  final List<XFile> files;
 
   /// Brouillon sauvegardé à reprendre (à la place de [files]).
   final SavedStudentDraft? saved;
@@ -41,6 +44,9 @@ class StudentBatchScreen extends StatefulWidget {
 
   /// Injectable pour les tests ; par défaut, dossier de l'application.
   final StudentDraftStore? draftStore;
+
+  /// Dossier où sont rangées les cartes déjà imprimées retirées du lot.
+  static const alreadyPrintedFolder = 'deja_imprimee';
 
   const StudentBatchScreen({
     super.key,
@@ -67,7 +73,24 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
   // Identifiant proposé au serveur dès la première validation : si la
   // réponse se perd, la resynchronisation retrouve le lot créé.
   String _requestedBatchId = newBatchId();
-  File? _pdfFile;
+  // PDF du lot : fichier du dossier de l'app (Android) ou contenu en mémoire
+  // (web, perdu à la fermeture de l'onglet).
+  XFile? _pdfFile;
+
+  // Cartes déjà copiées (sans déplacement) dans « deja_imprimee » : pas de
+  // seconde copie si le lot est revalidé.
+  final Set<String> _sortedCopies = {};
+
+  /// Carte déjà imprimée retirée et rangée dans « deja_imprimee » : elle
+  /// sort de l'ensemble affiché, comme les doublons exacts écartés (elle
+  /// reste tracée dans le lot comme carte retirée).
+  bool _isSorted(BatchCard c) =>
+      c.isRemoved &&
+      (FileService.isInFolder(
+            c.sourcePath,
+            StudentBatchScreen.alreadyPrintedFolder,
+          ) ||
+          _sortedCopies.contains(c.sourcePath));
 
   PrintHistoryService get _history =>
       widget.historyService ?? PrintHistoryService.instance;
@@ -120,7 +143,7 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
     for (var i = 0; i < draft.cards.length; i++) {
       try {
         final hash = await HashService.calculateSha256(
-          File(draft.cards[i].sourcePath),
+          XFile(draft.cards[i].sourcePath),
         );
         draft.setFingerprint(i, hash);
       } catch (_) {
@@ -143,7 +166,9 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
       _requestedBatchId = saved.pendingBatchId;
       _status = saved.status;
       final pdf = saved.pdfPath;
-      _pdfFile = pdf != null && File(pdf).existsSync() ? File(pdf) : null;
+      _pdfFile = pdf != null && !kIsWeb && File(pdf).existsSync()
+          ? XFile(pdf)
+          : null;
       _isBusy = false;
     });
     if (saved.missingFiles > 0) {
@@ -168,7 +193,7 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
             batchId: _batchId,
             pendingBatchId: _requestedBatchId,
             status: _status,
-            pdfPath: _pdfFile?.path,
+            pdfPath: kIsWeb ? null : _pdfFile?.path,
           );
     operation.catchError((_) {});
   }
@@ -240,6 +265,13 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
       );
     } on HistoryUnavailableException catch (e) {
       _showSnackBar(e.message, isError: true);
+    } catch (e) {
+      debugPrint('Verification de l\'historique en echec : $e');
+      _showSnackBar(
+        "Verification impossible : rien n'est declare inedit. "
+        'Reessayez une fois connecte.',
+        isError: true,
+      );
     } finally {
       _setBusy(false);
     }
@@ -297,6 +329,101 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
     } on AccessDeniedException catch (e) {
       _showSnackBar(e.message, isError: true);
       return false;
+    } catch (e) {
+      // Erreur locale (génération du PDF, lecture d'une image…) : jamais
+      // silencieuse, l'opérateur doit savoir que l'étape n'a pas abouti.
+      debugPrint('Etape « $message » en echec : $e');
+      _showSnackBar('Etape impossible : $e', isError: true);
+      return false;
+    } finally {
+      _setBusy(false);
+    }
+  }
+
+  /// Range les images des cartes déjà imprimées retirées du lot dans un
+  /// dossier « deja_imprimee », comme le tri des doublons : déplacées à côté
+  /// des originaux si l'accès à tous les fichiers est accordé, sinon copiées
+  /// dans le stockage externe de l'application. Retourne un message de bilan,
+  /// ou `null` s'il n'y avait rien à ranger.
+  Future<String?> _sortRemovedAlreadyPrinted(StudentBatchDraft draft) async {
+    if (kIsWeb) return null;
+    final cards = draft.removedAlreadyPrinted
+        .where((c) => !_isSorted(c))
+        .toList();
+    if (cards.isEmpty) return null;
+
+    _setBusy(true, 'Rangement de ${cards.length} carte(s) deja imprimee(s)...');
+    try {
+      final isMobile = Platform.isAndroid || Platform.isIOS;
+      final fullAccess =
+          Platform.isAndroid && await Permission.manageExternalStorage.isGranted;
+      // Image importée depuis la galerie : copie privée de l'application,
+      // inutile de la déplacer sur place.
+      bool inPlace(BatchCard c) =>
+          !isMobile || (fullAccess && c.sourcePath.startsWith('/storage/'));
+
+      // Regroupement par dossier de destination.
+      final groups = <String, List<BatchCard>>{};
+      final copied = <BatchCard>{};
+      Directory? fallback;
+      for (final card in cards) {
+        Directory parent;
+        if (inPlace(card)) {
+          parent = File(card.sourcePath).parent;
+        } else {
+          fallback ??= Platform.isAndroid
+              ? (await getExternalStorageDirectory() ??
+                    await getApplicationDocumentsDirectory())
+              : await getApplicationDocumentsDirectory();
+          parent = fallback;
+          copied.add(card);
+        }
+        groups.putIfAbsent(parent.path, () => []).add(card);
+      }
+
+      var moved = 0;
+      final errors = <String>[];
+      final folders = <String>{};
+      for (final entry in groups.entries) {
+        final isCopy = copied.contains(entry.value.first);
+        final result = await FileService.moveFilesToFolder(
+          entry.value.map((c) => File(c.sourcePath)).toList(),
+          targetParent: Directory(entry.key),
+          folderName: StudentBatchScreen.alreadyPrintedFolder,
+          deleteOriginal: !isCopy,
+        );
+        moved += result.moved;
+        errors.addAll(result.errors);
+        if (result.moved > 0) folders.add(result.folderPath);
+        for (final card in entry.value) {
+          final newPath = result.newPaths[card.sourcePath];
+          if (newPath == null) continue;
+          if (isCopy) {
+            _sortedCopies.add(card.sourcePath);
+          } else {
+            card.sourcePath = newPath;
+          }
+        }
+      }
+      if (mounted) setState(() {});
+      _persist();
+
+      final username = AuthService.instance.currentUser?.username ?? 'Inconnu';
+      if (moved > 0) {
+        await DatabaseService.instance.logActivity(
+          username,
+          'Rangement',
+          '$moved carte(s) deja imprimee(s) retiree(s) rangee(s) dans : '
+              '${folders.join(', ')}',
+          count: moved,
+        );
+      }
+      return '$moved carte(s) deja imprimee(s) rangee(s) dans '
+          '${folders.isEmpty ? StudentBatchScreen.alreadyPrintedFolder : folders.join(', ')}'
+          '${errors.isEmpty ? '.' : ' — echecs : ${errors.join('; ')}'}';
+    } catch (e) {
+      debugPrint('Rangement des cartes deja imprimees en echec : $e');
+      return 'Rangement des cartes deja imprimees impossible : $e';
     } finally {
       _setBusy(false);
     }
@@ -304,16 +431,22 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
 
   Future<void> _submit() async {
     final draft = _draft!;
-    await _runStep('Validation du lot par le serveur...', () async {
-      final batchId = await _batches.submit(
-        draft,
-        batchId: _batchId ?? _requestedBatchId,
-      );
-      setState(() {
-        _batchId = batchId;
-        _status = BatchStatus.controle;
-      });
-    });
+    final sortMessage = await _sortRemovedAlreadyPrinted(draft);
+    final submitted = await _runStep(
+      'Validation du lot par le serveur...',
+      () async {
+        final batchId = await _batches.submit(
+          draft,
+          batchId: _batchId ?? _requestedBatchId,
+        );
+        setState(() {
+          _batchId = batchId;
+          _status = BatchStatus.controle;
+        });
+      },
+    );
+    // En cas d'échec, le message d'erreur de la validation reste affiché.
+    if (submitted && sortMessage != null) _showSnackBar(sortMessage);
   }
 
   Future<void> _backToDraft() async {
@@ -335,14 +468,27 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
   Future<void> _preparePdf() async {
     final draft = _draft!;
     await _runStep('Generation du PDF...', () async {
-      final files = draft.cardsToPrint.map((c) => File(c.sourcePath)).toList();
-      final dir = await getApplicationDocumentsDirectory();
-      final pdfFile = await PdfService.generateCardGridPdf(
+      final files = draft.cardsToPrint.map((c) => XFile(c.sourcePath)).toList();
+      final bytes = await PdfService.generateCardGridPdf(
         files,
-        '${dir.path}/lot_${_batchId}_${DateTime.now().millisecondsSinceEpoch}.pdf',
         traceInfo: _traceInfo(),
       );
-      final digest = sha256.convert(await pdfFile.readAsBytes()).toString();
+      final fileName =
+          'lot_${_batchId}_${DateTime.now().millisecondsSinceEpoch}.pdf';
+      final XFile pdfFile;
+      if (kIsWeb) {
+        pdfFile = XFile.fromData(
+          bytes,
+          name: fileName,
+          mimeType: 'application/pdf',
+        );
+      } else {
+        final dir = await getApplicationDocumentsDirectory();
+        final path = '${dir.path}/$fileName';
+        await File(path).writeAsBytes(bytes);
+        pdfFile = XFile(path);
+      }
+      final digest = sha256.convert(bytes).toString();
       await _batches.transition(
         _batchId!,
         _status,
@@ -362,12 +508,27 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
   /// Retourne l'emplacement choisi, ou `null` (annulation ou échec).
   Future<String?> _exportPdf() async {
     final pdf = _pdfFile;
-    if (pdf == null || !pdf.existsSync()) {
+    if (pdf == null || (!kIsWeb && !File(pdf.path).existsSync())) {
       _showSnackBar(
         'PDF introuvable sur cet appareil : annulez le lot et recommencez.',
         isError: true,
       );
       return null;
+    }
+    if (kIsWeb) {
+      // Navigateur : téléchargement direct (dossier Téléchargements).
+      try {
+        final name = 'lot_${_batchId!}.pdf';
+        await XFile.fromData(
+          await pdf.readAsBytes(),
+          name: name,
+          mimeType: 'application/pdf',
+        ).saveTo(name);
+        return 'Telechargements/$name';
+      } catch (_) {
+        _showSnackBar("Telechargement du PDF impossible.", isError: true);
+        return null;
+      }
     }
     try {
       final bytes = await pdf.readAsBytes();
@@ -417,10 +578,29 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
   Future<void> _sendToPrinter() async {
     final pdf = _pdfFile;
     if (pdf == null) return;
-    final result = await SharePlus.instance.share(
-      ShareParams(files: [XFile(pdf.path)], text: 'Lot ${_batchId!}'),
-    );
+    final ShareResult result;
+    try {
+      result = await SharePlus.instance.share(
+        ShareParams(files: [pdf], text: 'Lot ${_batchId!}'),
+      );
+    } catch (_) {
+      // Navigateur sans partage de fichiers (fréquent sur ordinateur).
+      _showSnackBar(
+        'Partage indisponible sur cet appareil : utilisez « Enregistrer » '
+        "puis transmettez le PDF a l'imprimerie.",
+        isError: true,
+      );
+      return;
+    }
     if (result.status == ShareResultStatus.dismissed) return;
+    if (result.status == ShareResultStatus.unavailable && kIsWeb) {
+      _showSnackBar(
+        'Partage indisponible dans ce navigateur : utilisez « Enregistrer » '
+        "puis transmettez le PDF a l'imprimerie.",
+        isError: true,
+      );
+      return;
+    }
     await _runStep("Envoi a l'imprimerie...", () async {
       await _batches.transition(
         _batchId!,
@@ -591,14 +771,16 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
   }
 
   Widget _buildContent(StudentBatchDraft draft) {
+    final sortedCount = draft.cards.where(_isSorted).length;
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
       children: [
         _buildStatusBanner(),
         const SizedBox(height: 12),
         Text(
-          '${draft.cards.length} carte(s) importee(s)'
-          '${draft.exactDuplicatesRemoved > 0 ? ' — ${draft.exactDuplicatesRemoved} doublon(s) exact(s) ecarte(s)' : ''}.\n'
+          '${draft.cards.length - sortedCount} carte(s) dans le lot'
+          '${draft.exactDuplicatesRemoved > 0 ? ' — ${draft.exactDuplicatesRemoved} doublon(s) exact(s) ecarte(s)' : ''}'
+          '${sortedCount > 0 ? ' — $sortedCount deja imprimee(s) rangee(s) dans « ${StudentBatchScreen.alreadyPrintedFolder} »' : ''}.\n'
           'Chaque carte est identifiee automatiquement par son fichier. '
           'Le matricule est facultatif : saisissez-le si possible, il '
           'detecte aussi une carte re-photographiee. Verifiez ensuite '
@@ -606,7 +788,8 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
           style: TextStyle(color: Colors.grey.shade700, fontSize: 13),
         ),
         const SizedBox(height: 12),
-        for (var i = 0; i < draft.cards.length; i++) _buildCardTile(draft, i),
+        for (var i = 0; i < draft.cards.length; i++)
+          if (!_isSorted(draft.cards[i])) _buildCardTile(draft, i),
       ],
     );
   }
@@ -676,20 +859,31 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
         child: Icon(Icons.picture_as_pdf, size: 36),
       );
     }
+    Widget broken(_, _, _) => const SizedBox(
+      width: 86,
+      height: 54,
+      child: Icon(Icons.broken_image_outlined),
+    );
     return ClipRRect(
       borderRadius: BorderRadius.circular(6),
-      child: Image.file(
-        File(path),
-        width: 86,
-        height: 54,
-        fit: BoxFit.cover,
-        cacheWidth: 200,
-        errorBuilder: (_, _, _) => const SizedBox(
-          width: 86,
-          height: 54,
-          child: Icon(Icons.broken_image_outlined),
-        ),
-      ),
+      // Web : adresse `blob:` de l'image importée dans le navigateur.
+      child: kIsWeb
+          ? Image.network(
+              path,
+              width: 86,
+              height: 54,
+              fit: BoxFit.cover,
+              cacheWidth: 200,
+              errorBuilder: broken,
+            )
+          : Image.file(
+              File(path),
+              width: 86,
+              height: 54,
+              fit: BoxFit.cover,
+              cacheWidth: 200,
+              errorBuilder: broken,
+            ),
     );
   }
 

@@ -64,7 +64,8 @@ class DefaultFirebaseOptions {
     messagingSenderId: '989817367971',
     projectId: 'gestioncarte-8c596',
     storageBucket: 'gestioncarte-8c596.firebasestorage.app',
-    iosClientId: '989817367971-1t299tq83ohpc83sgpq96sd9ka033dft.apps.googleusercontent.com',
+    iosClientId:
+        '989817367971-1t299tq83ohpc83sgpq96sd9ka033dft.apps.googleusercontent.com',
     iosBundleId: 'com.cardmanager.cardManager',
   );
 
@@ -74,7 +75,8 @@ class DefaultFirebaseOptions {
     messagingSenderId: '989817367971',
     projectId: 'gestioncarte-8c596',
     storageBucket: 'gestioncarte-8c596.firebasestorage.app',
-    iosClientId: '989817367971-1t299tq83ohpc83sgpq96sd9ka033dft.apps.googleusercontent.com',
+    iosClientId:
+        '989817367971-1t299tq83ohpc83sgpq96sd9ka033dft.apps.googleusercontent.com',
     iosBundleId: 'com.cardmanager.cardManager',
   );
 

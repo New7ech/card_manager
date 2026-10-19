@@ -31,3 +31,32 @@ flutter build apk --release
 Publie les règles, si ce n'est pas déjà fait : firebase deploy --only firestore:rules,firestore:indexes.
 Recompile : flutter build apk --release.
 Installe le nouveau app-release.apk sur les téléphones.
+
+installation sur pc
+
+Option 1 — Dans Chrome (déjà prête, rien à installer)
+D'après flutter doctor, Chrome est détecté sur ton PC. Dans le dossier du projet :
+
+
+flutter pub get
+flutter run -d chrome
+Pour en faire une vraie installation, utilisable sans VS Code :
+
+
+flutter build web --release
+Le site est généré dans build\web. Il faut ensuite l'héberger, par exemple avec firebase deploy --only hosting, mais Hosting n'est pas encore configuré dans firebase.json.
+
+Option 2 — Application Windows (.exe)
+Le dossier windows/ et la configuration Firebase pour Windows existent déjà. En revanche, le bureau Windows est désactivé dans ton Flutter et Visual Studio n'est pas installé.
+
+Installe Visual Studio 2022 Community (pas VS Code) en cochant la charge de travail « Développement Desktop en C++ ».
+Active la cible Windows :
+
+flutter config --enable-windows-desktop
+flutter doctor
+La ligne « Visual Studio » doit apparaître avec un ✓.
+Lance ou compile l'application :
+
+flutter run -d windows
+flutter build windows --release
+L'exécutable est créé dans build\windows\x64\runner\Release\card_manager.exe. Copie tout le dossier Release, pas seulement le .exe.

@@ -1,5 +1,7 @@
 import 'dart:io';
+import 'package:cross_file/cross_file.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 
 class FileService {
   static const _supportedExtensions = {
@@ -109,9 +111,30 @@ class FileService {
 
   // ── Méthode historique conservée (Classer / Dupliquer) ──────────────────
 
-  static Future<List<File>?> pickImagesFromFolder() async {
+  static Future<List<XFile>?> pickImagesFromFolder() async {
+    if (kIsWeb) return _pickFilesWeb();
     final sel = await pickFolder();
-    return sel?.files;
+    return sel?.files.map((f) => XFile(f.path)).toList();
+  }
+
+  // ── Web ──────────────────────────────────────────────────────────────────
+
+  /// Le navigateur ne donne accès ni aux dossiers ni aux chemins : sélection
+  /// multiple de fichiers, lus en mémoire.
+  static Future<List<XFile>?> _pickFilesWeb() async {
+    final result = await FilePicker.platform.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: _supportedExtensions
+          .map((e) => e.substring(1))
+          .toList(),
+      allowMultiple: true,
+      withData: true,
+    );
+    if (result == null) return null; // annulation
+    return [
+      for (final f in result.files)
+        if (f.bytes != null) XFile.fromData(f.bytes!, name: f.name),
+    ]..sort((a, b) => a.name.compareTo(b.name));
   }
 
   // ── Déplacement des doublons ─────────────────────────────────────────────
@@ -132,21 +155,45 @@ class FileService {
         '${now.minute.toString().padLeft(2, '0')}'
         '${now.second.toString().padLeft(2, '0')}';
 
+    return moveFilesToFolder(
+      duplicates,
+      targetParent: targetParent,
+      folderName: 'doublons_$ts',
+      deleteOriginal: deleteOriginal,
+    );
+  }
+
+  // ── Rangement dans un dossier nommé ──────────────────────────────────────
+
+  /// Crée (si besoin) le sous-dossier [folderName] dans [targetParent] et y
+  /// déplace (ou copie si [deleteOriginal] est faux) chaque fichier de
+  /// [files]. Un fichier déjà présent dans le dossier n'est jamais écrasé.
+  static Future<MoveResult> moveFilesToFolder(
+    List<File> files, {
+    required Directory targetParent,
+    required String folderName,
+    bool deleteOriginal = true,
+  }) async {
     final sep = Platform.pathSeparator;
-    final destDir = Directory('${targetParent.path}${sep}doublons_$ts');
+    final destDir = Directory('${targetParent.path}$sep$folderName');
     await destDir.create(recursive: true);
 
     final usedNames = <String>{};
     final errors = <String>[];
+    final newPaths = <String, String>{};
     int moved = 0;
 
-    for (final file in duplicates) {
+    for (final file in files) {
       if (!file.existsSync()) {
         errors.add('${_basename(file.path)} : fichier introuvable');
         continue;
       }
 
-      final name = _uniqueName(_basename(file.path), usedNames);
+      final name = _uniqueName(
+        _basename(file.path),
+        usedNames,
+        exists: (n) => File('${destDir.path}$sep$n').existsSync(),
+      );
       usedNames.add(name);
       final destPath = '${destDir.path}$sep$name';
 
@@ -157,6 +204,7 @@ class FileService {
           await file.copy(destPath);
         }
         moved++;
+        newPaths[file.path] = destPath;
       } catch (e) {
         if (!deleteOriginal) {
           errors.add('$name : $e');
@@ -167,13 +215,19 @@ class FileService {
           await file.copy(destPath);
           await file.delete();
           moved++;
+          newPaths[file.path] = destPath;
         } catch (e) {
           errors.add('$name : $e');
         }
       }
     }
 
-    return MoveResult(folderPath: destDir.path, moved: moved, errors: errors);
+    return MoveResult(
+      folderPath: destDir.path,
+      moved: moved,
+      errors: errors,
+      newPaths: newPaths,
+    );
   }
 
   // ── Utilitaires ──────────────────────────────────────────────────────────
@@ -185,6 +239,13 @@ class FileService {
 
   static bool isPdf(String path) => path.toLowerCase().endsWith('.pdf');
 
+  /// Vrai si le fichier [path] est directement dans un dossier [folderName].
+  static bool isInFolder(String path, String folderName) {
+    final normalized = path.replaceAll('\\', '/');
+    final parts = normalized.split('/');
+    return parts.length >= 2 && parts[parts.length - 2] == folderName;
+  }
+
   static String _basename(String path) {
     final lastBack = path.lastIndexOf('\\');
     final lastFwd = path.lastIndexOf('/');
@@ -192,8 +253,13 @@ class FileService {
     return last >= 0 ? path.substring(last + 1) : path;
   }
 
-  static String _uniqueName(String original, Set<String> used) {
-    if (!used.contains(original)) return original;
+  static String _uniqueName(
+    String original,
+    Set<String> used, {
+    bool Function(String name)? exists,
+  }) {
+    bool taken(String n) => used.contains(n) || (exists?.call(n) ?? false);
+    if (!taken(original)) return original;
     final dot = original.lastIndexOf('.');
     final base = dot >= 0 ? original.substring(0, dot) : original;
     final ext = dot >= 0 ? original.substring(dot) : '';
@@ -202,7 +268,7 @@ class FileService {
     do {
       candidate = '${base}_$i$ext';
       i++;
-    } while (used.contains(candidate));
+    } while (taken(candidate));
     return candidate;
   }
 }
@@ -228,9 +294,13 @@ class MoveResult {
   final int moved;
   final List<String> errors;
 
+  /// Chemin d'origine -> nouveau chemin, pour chaque fichier rangé.
+  final Map<String, String> newPaths;
+
   MoveResult({
     required this.folderPath,
     required this.moved,
     required this.errors,
+    this.newPaths = const {},
   });
 }
