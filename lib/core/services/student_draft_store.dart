@@ -17,6 +17,9 @@ class SavedStudentDraft {
   final List<String> sourcePaths;
   final List<String> identifiers;
   final List<bool> removed;
+
+  /// Lecture automatique de chaque carte (null : rien lu, ou ancienne sauvegarde).
+  final List<DetectedCard?> detected;
   final int exactDuplicatesRemoved;
 
   /// Lot déjà connu du serveur (null si jamais validé).
@@ -38,6 +41,7 @@ class SavedStudentDraft {
     required this.sourcePaths,
     required this.identifiers,
     required this.removed,
+    this.detected = const [],
     required this.exactDuplicatesRemoved,
     required this.batchId,
     required this.pendingBatchId,
@@ -55,6 +59,9 @@ class SavedStudentDraft {
       exactDuplicatesRemoved: exactDuplicatesRemoved,
     );
     for (var i = 0; i < sourcePaths.length; i++) {
+      if (i < detected.length && detected[i] != null) {
+        draft.setDetected(i, detected[i]);
+      }
       if (identifiers[i].isNotEmpty) draft.setIdentifier(i, identifiers[i]);
       if (removed[i]) draft.decide(i, CardDecision.retirer);
     }
@@ -140,6 +147,12 @@ class StudentDraftStore {
             'path': card.sourcePath,
             'identifier': card.identifierInput,
             'removed': card.isRemoved,
+            if (card.detected != null)
+              'detected': {
+                'issuer': card.detected!.issuer,
+                'period': card.detected!.period,
+                'ine': card.detected!.ine,
+              },
           },
       ],
     });
@@ -157,6 +170,7 @@ class StudentDraftStore {
       final paths = <String>[];
       final identifiers = <String>[];
       final removed = <bool>[];
+      final detected = <DetectedCard?>[];
       var missing = 0;
       for (final raw in data['cards'] as List) {
         final card = raw as Map;
@@ -168,11 +182,22 @@ class StudentDraftStore {
         paths.add(path);
         identifiers.add(card['identifier'] as String? ?? '');
         removed.add(card['removed'] == true);
+        final d = card['detected'];
+        detected.add(
+          d is Map && d['issuer'] is String && d['ine'] is String
+              ? DetectedCard(
+                  issuer: d['issuer'] as String,
+                  period: d['period'] as String?,
+                  ine: d['ine'] as String,
+                )
+              : null,
+        );
       }
       return SavedStudentDraft(
         sourcePaths: paths,
         identifiers: identifiers,
         removed: removed,
+        detected: detected,
         exactDuplicatesRemoved:
             (data['exactDuplicatesRemoved'] as num?)?.toInt() ?? 0,
         batchId: data['batchId'] as String?,

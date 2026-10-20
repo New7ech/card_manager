@@ -5,9 +5,13 @@
 // calculée automatiquement : réimprimer le même fichier est détecté sans
 // aucune saisie. Un matricule saisi (facultatif) la remplace et reste plus
 // fiable : une carte re-photographiée change d'empreinte.
+//
+// Mieux encore : l'INE lu automatiquement sur la carte (type `ine`), combiné
+// à l'émetteur et à la période de validité (voir card_text_parser.dart).
 
 enum CardIdType {
   matricule('matricule', 'Matricule'),
+  ine('ine', 'INE'),
   qr('qr', 'QR code'),
   barcode('barcode', 'Code-barres'),
   empreinte('empreinte', 'Empreinte image');
@@ -68,6 +72,11 @@ class CardIdentifier {
     final value = sha256Hex.toUpperCase().substring(0, 32);
     return CardIdentifier._(CardIdType.empreinte, value);
   }
+
+  /// Identifiant lu sur la carte : « EMETTEUR-PERIODE-INE »
+  /// (ex. `UJKZ-2026-2027-N04811420262`). `null` si la valeur est invalide.
+  static CardIdentifier? fromDetected(String value) =>
+      tryParse(CardIdType.ine, value);
 
   /// Reconstruit l'identifiant depuis une clé `cards/{key}`.
   static CardIdentifier? fromKey(String key) {

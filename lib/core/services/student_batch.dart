@@ -1,5 +1,8 @@
 import 'card_identifier.dart';
+import 'card_text_parser.dart';
 import 'print_history_service.dart';
+
+export 'card_text_parser.dart' show DetectedCard;
 
 // Brouillon d'un lot « Classer carte d'étudiant » : identification de chaque
 // carte, résultat de l'historique central et décisions de réimpression.
@@ -38,10 +41,18 @@ class BatchCard {
   /// Matricule saisi (facultatif) ; vide = identifiant automatique.
   String identifierInput = '';
 
-  /// Empreinte du fichier, calculée à l'import (identifiant par défaut).
+  /// Empreinte du fichier, calculée à l'import (identifiant de repli).
   CardIdentifier? fingerprint;
 
-  /// Identifiant retenu : matricule saisi s'il est valide, sinon empreinte.
+  /// Lecture automatique du texte de la carte (INE, émetteur, période).
+  DetectedCard? detected;
+
+  /// Identifiant automatique : INE lu sur la carte, sinon empreinte.
+  CardIdentifier? get automaticIdentifier =>
+      detected?.identifier ?? fingerprint;
+
+  /// Identifiant retenu : matricule saisi s'il est valide, sinon INE lu,
+  /// sinon empreinte.
   CardIdentifier? identifier;
   String? identifierError;
   HistoryStatus historyStatus = HistoryStatus.nonVerifie;
@@ -76,10 +87,23 @@ class StudentBatchDraft {
   void setFingerprint(int index, String sha256Hex) {
     final card = cards[index];
     card.fingerprint = CardIdentifier.fromFingerprint(sha256Hex);
-    if (card.identifierInput.trim().isEmpty) {
-      card.identifier = card.fingerprint;
-      _invalidate(card);
-    }
+    _applyAutomatic(card);
+  }
+
+  /// Résultat de la lecture du texte de la carte : son INE (avec émetteur et
+  /// période) devient l'identifiant si aucun matricule n'est saisi.
+  void setDetected(int index, DetectedCard? detected) {
+    final card = cards[index];
+    card.detected = detected;
+    _applyAutomatic(card);
+  }
+
+  void _applyAutomatic(BatchCard card) {
+    if (card.identifierInput.trim().isNotEmpty) return;
+    final automatic = card.automaticIdentifier;
+    if (automatic == card.identifier) return;
+    card.identifier = automatic;
+    _invalidate(card);
   }
 
   /// Saisie ou correction du matricule (facultatif) : invalide le contrôle
@@ -90,7 +114,7 @@ class StudentBatchDraft {
     card.identifierInput = raw;
     card.identifierError = null;
     card.identifier = raw.trim().isEmpty
-        ? card.fingerprint
+        ? card.automaticIdentifier
         : CardIdentifier.tryParse(
             idType,
             raw,

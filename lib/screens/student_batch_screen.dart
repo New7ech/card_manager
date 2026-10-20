@@ -15,6 +15,7 @@ import '../core/services/auth_service.dart';
 import '../core/services/batch_service.dart';
 import '../core/services/batch_state.dart';
 import '../core/services/card_identifier.dart';
+import '../core/services/card_text_reader.dart';
 import '../core/services/database_service.dart';
 import '../core/services/file_service.dart';
 import '../core/services/hash_service.dart';
@@ -45,6 +46,9 @@ class StudentBatchScreen extends StatefulWidget {
   /// Injectable pour les tests ; par défaut, dossier de l'application.
   final StudentDraftStore? draftStore;
 
+  /// Injectable pour les tests ; par défaut, OCR natif Android.
+  final Future<DetectedCard?> Function(String path)? textReader;
+
   /// Dossier où sont rangées les cartes déjà imprimées retirées du lot.
   static const alreadyPrintedFolder = 'deja_imprimee';
 
@@ -55,6 +59,7 @@ class StudentBatchScreen extends StatefulWidget {
     this.historyService,
     this.batchService,
     this.draftStore,
+    this.textReader,
   });
 
   @override
@@ -128,12 +133,30 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
     }
     _setBusy(true, 'Calcul des identifiants automatiques...');
     await _computeFingerprints(draft);
+    await _readCardTexts(draft);
     if (!mounted) return;
     setState(() {
       _draft = draft;
       _isBusy = false;
     });
     _persist();
+  }
+
+  /// Lit l'INE sur chaque carte (OCR de la photo ou du PDF) : il devient
+  /// l'identifiant, plus fiable que l'empreinte (une carte re-photographiée
+  /// garde le même INE). Rien de lu : l'empreinte reste l'identifiant.
+  Future<void> _readCardTexts(StudentBatchDraft draft) async {
+    final read = widget.textReader ?? CardTextReader.read;
+    final total = draft.cards.length;
+    for (var i = 0; i < total; i++) {
+      if (!mounted) return;
+      _setBusy(true, "Lecture de l'INE sur les cartes : ${i + 1} / $total...");
+      try {
+        draft.setDetected(i, await read(draft.cards[i].sourcePath));
+      } catch (_) {
+        // Lecture impossible : identifiant par empreinte.
+      }
+    }
   }
 
   /// Identifiant automatique de chaque carte : empreinte SHA-256 du fichier
@@ -781,9 +804,10 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
           '${draft.cards.length - sortedCount} carte(s) dans le lot'
           '${draft.exactDuplicatesRemoved > 0 ? ' — ${draft.exactDuplicatesRemoved} doublon(s) exact(s) ecarte(s)' : ''}'
           '${sortedCount > 0 ? ' — $sortedCount deja imprimee(s) rangee(s) dans « ${StudentBatchScreen.alreadyPrintedFolder} »' : ''}.\n'
-          'Chaque carte est identifiee automatiquement par son fichier. '
-          'Le matricule est facultatif : saisissez-le si possible, il '
-          'detecte aussi une carte re-photographiee. Verifiez ensuite '
+          "Chaque carte est identifiee automatiquement par son INE (lu sur "
+          "la carte, avec l'emetteur et l'annee ou la date de delivrance), "
+          "ou a defaut par son fichier. Le matricule est facultatif : "
+          "saisissez-le si l'INE n'a pas ete lu. Verifiez ensuite "
           "l'historique avant de generer le PDF.",
           style: TextStyle(color: Colors.grey.shade700, fontSize: 13),
         ),
@@ -822,11 +846,9 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
                             'Carte ${index + 1} — ${draft.idType.label} '
                             '(facultatif)',
                         helperText: card.identifierInput.trim().isEmpty
-                            ? (card.fingerprint == null
-                                  ? 'Fichier illisible : matricule obligatoire'
-                                  : 'Identifiant automatique : '
-                                        '${card.fingerprint!.label}')
+                            ? _automaticHelp(card)
                             : null,
+                        helperMaxLines: 3,
                         errorText: card.identifierInput.isEmpty
                             ? null
                             : card.identifierError,
@@ -849,6 +871,25 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
         ),
       ),
     );
+  }
+
+  /// Explication de l'identifiant automatique d'une carte.
+  String _automaticHelp(BatchCard card) {
+    final detected = card.detected;
+    final fromIne = detected?.identifier;
+    if (fromIne != null) {
+      return 'Identifiant automatique (INE lu) : ${detected!.issuer} · '
+          '${detected.period} · ${detected.ine}';
+    }
+    if (card.fingerprint == null) {
+      return 'Fichier illisible : matricule obligatoire';
+    }
+    final fallback = 'Identifiant automatique : ${card.fingerprint!.label}';
+    // INE lu mais sans année ni date : un renouvellement serait confondu
+    // avec une réimpression, l'empreinte reste l'identifiant.
+    return detected == null
+        ? fallback
+        : '$fallback (INE ${detected.ine} lu, annee/date introuvable)';
   }
 
   Widget _buildThumbnail(String path) {

@@ -150,12 +150,22 @@ explicite. Une version Blaze (Cloud Functions + Telegram automatique) existe dan
 ## 🪪 Identification des cartes et historique central
 
 - Chaque carte d'étudiant est identifiée par un `CardIdentifier` :
-  - **par défaut, automatiquement** : empreinte SHA-256 du fichier image, tronquée à 32 caractères
+  - **en priorité, l'INE lu sur la carte** (type `ine`) : à l'import, `CardTextReader` envoie
+    chaque photo / PDF à l'OCR natif (`MethodChannel` …`/ocr`, méthode `recognizeText`,
+    `CardTextRecognizer.kt` : Tesseract, première page PDF à 300 DPI, photo redressée EXIF) ;
+    `CardTextParser` (Dart pur) en tire `EMETTEUR-PERIODE-INE`, ex.
+    `ine_UJKZ-2026-2027-N04811420262` ou `ine_SOTRACO-20261005-N01188820261`. Émetteur :
+    `SOTRACO`, université connue (`CardTextParser.universities`, à compléter), sinon `ETU` /
+    `CARTE`. Période : année académique, sinon date de délivrance — une nouvelle année ou un
+    abonnement renouvelé est donc une carte **inédite**, et la carte UJKZ et l'abonnement SOTRACO
+    du même étudiant restent distincts. INE lu sans période : non utilisé (repli sur
+    l'empreinte). Android uniquement ; la lecture est conservée dans le brouillon local ;
+  - **à défaut, automatiquement** : empreinte SHA-256 du fichier image, tronquée à 32 caractères
     (type `empreinte`, clé `empreinte_<hex>`), calculée à l'import (`HashService.calculateSha256`,
     `StudentBatchDraft.setFingerprint`). Réimprimer le même fichier est détecté sans saisie ;
   - **matricule facultatif** : s'il est saisi (et valide), il remplace l'empreinte. Il est plus
     fiable : une carte re-photographiée ou modifiée change d'empreinte et paraîtrait inédite ;
-  - l'OCR n'extrait que nom/prénom et aucun QR/code-barres n'est lu. Nom + prénom ne servent
+  - le QR code des cartes ne contient pas l'INE et n'est pas lu. Nom + prénom ne servent
     **jamais** de clé ; un identifiant attribué à chaque import (ex. nom d'utilisateur + numéro)
     est proscrit car il rendrait toute réimpression « inédite ».
 - Les conflits et rapports désignent une carte par sa clé ; `CardIdentifier.labelOfKey` affiche le

@@ -371,7 +371,7 @@ class PdfProcessor(private val context: Context) {
     /**
      * Vérifie et copie le fichier linguistique requis. Lance une erreur explicite s'il est manquant.
      */
-    private suspend fun prepareTesseractData(): String = withContext(Dispatchers.IO) {
+    internal suspend fun prepareTesseractData(): String = withContext(Dispatchers.IO) {
         val tesseractDir = File(context.filesDir, "tesseract")
         val tessDataDir = File(tesseractDir, "tessdata")
         if (!tessDataDir.exists()) {

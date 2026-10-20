@@ -29,8 +29,12 @@ class _AdminHistoryTabState extends State<AdminHistoryTab> {
 
   void _searchByCard() {
     String? error;
+    // « UJKZ-2026-2027-N04811420262 » : identifiant lu sur la carte (INE).
+    final isIne = RegExp(
+      r'^[A-Z]+-.+-N\d{11}$',
+    ).hasMatch(CardIdentifier.normalize(_identifierController.text));
     final id = CardIdentifier.tryParse(
-      CardIdType.matricule,
+      isIne ? CardIdType.ine : CardIdType.matricule,
       _identifierController.text,
       onError: (m) => error = m,
     );
