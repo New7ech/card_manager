@@ -16,6 +16,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'helpers/memory_batch_backend.dart';
 import 'helpers/memory_draft_store.dart';
+import 'helpers/temp_directory.dart';
 
 void main() {
   late Directory tempDir;
@@ -40,7 +41,7 @@ void main() {
 
   tearDown(() async {
     AuthService.instance.setCurrentUserForTest(null);
-    await tempDir.delete(recursive: true);
+    await deleteTempDirectory(tempDir);
   });
 
   // Depuis l'étape 3, le PDF n'est généré qu'après « Valider le lot »

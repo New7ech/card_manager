@@ -1,0 +1,6 @@
+{
+  "projects": {
+    "default": "demo-card-manager",
+    "production": "gestioncarte-8c596"
+  }
+}

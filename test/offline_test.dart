@@ -19,6 +19,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'helpers/memory_batch_backend.dart';
 import 'helpers/memory_draft_store.dart';
+import 'helpers/temp_directory.dart';
 
 final _offlineHistory = PrintHistoryService.withReader(
   (_) async =>
@@ -77,7 +78,7 @@ void main() {
 
   tearDown(() async {
     AuthService.instance.setCurrentUserForTest(null);
-    await tempDir.delete(recursive: true);
+    await deleteTempDirectory(tempDir);
   });
 
   group('StudentDraftStore', () {

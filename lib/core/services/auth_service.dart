@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 
+import 'app_environment.dart';
 import 'database_service.dart';
 import 'role_policy.dart';
 
@@ -19,9 +20,6 @@ bool _isUsernameValid(String username) =>
 
 String _usernameValidationError() =>
     "Le nom d'utilisateur ne peut contenir que des lettres, chiffres, '.', '_' ou '-'.";
-
-const _googleServerClientId =
-    '989817367971-s74c0ocl93qssguq25hhgtv2gu9flibh.apps.googleusercontent.com';
 
 class AuthResult {
   final bool success;
@@ -51,9 +49,9 @@ class AuthService {
   // qu'une application Firebase soit initialisée.
   firebase_auth.FirebaseAuth get _auth => firebase_auth.FirebaseAuth.instance;
   FirebaseFirestore get _firestore => FirebaseFirestore.instance;
-  final GoogleSignIn _googleSignIn = GoogleSignIn(
+  late final GoogleSignIn _googleSignIn = GoogleSignIn(
     scopes: ['email'],
-    serverClientId: _googleServerClientId,
+    serverClientId: AppEnvironment.current.googleServerClientId,
   );
 
   User? _currentUser;
@@ -403,6 +401,12 @@ class AuthService {
   }
 
   Future<AuthResult> signInWithGoogle() async {
+    if (!AppEnvironment.current.googleSignInAvailable) {
+      return AuthResult(
+        success: false,
+        message: 'Connexion Google indisponible dans cet environnement.',
+      );
+    }
     try {
       final firebase_auth.UserCredential userCredential;
       GoogleSignInAccount? googleUser;
@@ -778,7 +782,7 @@ class AuthService {
   String _googlePlatformErrorMessage(PlatformException e) {
     final rawMessage = '${e.code} ${e.message ?? ''} ${e.details ?? ''}';
     if (rawMessage.contains('10') || e.code == 'sign_in_failed') {
-      return "Connexion Google non configuree pour Android. Ajoutez les empreintes SHA-1/SHA-256 dans Firebase, regenerez google-services.json, puis reinstallez l'app.";
+      return "Connexion Google non configuree pour Android. Ajoutez les empreintes SHA-1/SHA-256 de cette version dans le projet Firebase.";
     }
     if (e.code == 'sign_in_canceled') {
       return 'Connexion Google annulee.';

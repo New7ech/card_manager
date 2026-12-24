@@ -3,19 +3,24 @@ import 'dart:async';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart' as firebase_auth;
-import 'package:firebase_core/firebase_core.dart';
+import 'core/services/app_environment.dart';
 import 'core/services/auth_service.dart';
 import 'core/services/database_service.dart';
 import 'core/services/role_policy.dart';
 import 'core/services/telegram_service.dart';
-import 'firebase_options.dart';
 import 'screens/login_screen.dart';
 import 'screens/home_screen.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
-  await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
+  // Émulateur local par défaut : la production exige une option explicite.
+  try {
+    await AppEnvironment.current.initializeFirebase();
+  } on EnvironmentException catch (e) {
+    runApp(EnvironmentErrorApp(message: e.message));
+    return;
+  }
 
   // Initialize local JSON database for activity logs.
   await DatabaseService.instance.init();
@@ -32,6 +37,54 @@ final GlobalKey<NavigatorState> appNavigatorKey = GlobalKey<NavigatorState>();
 final GlobalKey<ScaffoldMessengerState> appMessengerKey =
     GlobalKey<ScaffoldMessengerState>();
 
+/// Rappel permanent de l'environnement, absent en production.
+class EnvironmentBanner extends StatelessWidget {
+  final String? label;
+  final Widget child;
+
+  const EnvironmentBanner({
+    super.key,
+    required this.label,
+    required this.child,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final label = this.label;
+    if (label == null) return child;
+    return Banner(
+      message: label,
+      location: BannerLocation.bottomStart,
+      color: const Color(0xFF9A3412),
+      child: child,
+    );
+  }
+}
+
+/// Écran affiché à la place de l'application si la configuration est invalide.
+class EnvironmentErrorApp extends StatelessWidget {
+  final String message;
+
+  const EnvironmentErrorApp({super.key, required this.message});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      home: Scaffold(
+        body: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Text(
+              'Configuration invalide\n\n$message',
+              textAlign: TextAlign.center,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class CardManagerApp extends StatelessWidget {
   const CardManagerApp({super.key});
 
@@ -41,6 +94,11 @@ class CardManagerApp extends StatelessWidget {
       navigatorKey: appNavigatorKey,
       scaffoldMessengerKey: appMessengerKey,
       title: 'Gestion de Cartes',
+      debugShowCheckedModeBanner: false,
+      builder: (_, child) => EnvironmentBanner(
+        label: AppEnvironment.current.bannerLabel,
+        child: child ?? const SizedBox.shrink(),
+      ),
       theme: ThemeData(
         colorScheme: ColorScheme.fromSeed(
           seedColor: const Color(0xFF1E3A8A), // Sleek, premium deep blue
@@ -78,7 +136,6 @@ class CardManagerApp extends StatelessWidget {
           );
         },
       ),
-      debugShowCheckedModeBanner: false,
     );
   }
 

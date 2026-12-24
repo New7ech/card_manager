@@ -31,17 +31,23 @@ utilisateurs standards. Ne jamais diffuser leurs mots de passe.
 
 Pour éviter tout risque sur les vrais comptes, séparer les environnements :
 
-| Environnement | Usage | Données autorisées |
+| `CARD_ENV` | Usage | Données autorisées |
 | --- | --- | --- |
-| Test | Développement, essais et démonstrations | Comptes et cartes fictifs uniquement |
-| Production | Application réellement utilisée | Comptes réels et statistiques de production |
+| `emulateur` (par défaut) | Développement et essais, sans connexion à un vrai projet | Fictives uniquement |
+| `test` | Essais sur téléphone et démonstrations | Fictives uniquement |
+| `production` | Application réellement utilisée | Comptes réels et statistiques de production |
 
-La configuration Firebase utilisée par Android se trouve dans
-`android/app/google-services.json`. Avant de tester contre un autre projet
-Firebase, conserver une copie sûre de la configuration de production et
-télécharger la configuration du projet de test. À terme, il est préférable de
-mettre en place des variantes Android (`test` et `production`) afin d'éviter
-tout remplacement manuel.
+Un bandeau affiche l'environnement hors production. Sur Android, les versions
+`emulateur` et `test` sont des applications distinctes, installables à côté de
+la vraie. Ne pas remettre `android/app/google-services.json` : ce fichier
+imposerait un projet Firebase quel que soit l'environnement demandé.
+
+Pour l'environnement `test`, créer un projet Firebase séparé, y activer la
+connexion par email, publier les règles, puis :
+
+1. copier `config/test.exemple.json` en `config/test.json` (ignoré par Git) ;
+2. y reporter la configuration de l'application du projet de test ;
+3. lancer `flutter run --dart-define-from-file=config/test.json`.
 
 ## Vérifications avant une livraison
 
@@ -49,12 +55,13 @@ Exécuter ces commandes depuis la racine du projet :
 
 ```powershell
 flutter pub get
-flutter analyze
+flutter analyze --no-fatal-infos
 flutter test
-flutter build apk --release
+flutter build apk --release --dart-define=CARD_ENV=production
 ```
 
-Après la génération, installer l'APK sur au moins un téléphone Android et
+Les parcours ci-dessous créent des données : les vérifier avec une version
+`test`, jamais avec l'APK de production. Installer cette version sur au moins un téléphone Android et
 vérifier manuellement :
 
 - l'inscription, la connexion et la déconnexion ;
@@ -63,9 +70,7 @@ vérifier manuellement :
 - la duplication d'une carte avec différents nombres de copies ;
 - la lecture OCR d'un PDF lisible et le signalement des cartes non reconnues ;
 - l'affichage des statistiques dans le panneau administrateur ;
-- le blocage d'un compte de test et sa déconnexion automatique ;
-- l'envoi Telegram, uniquement avec un bot et un groupe de test si cette
-  intégration est activée.
+- le blocage d'un compte de test et sa déconnexion automatique.
 
 Une version ne doit pas être distribuée si une régression bloque l'un de ces
 parcours principaux.
@@ -125,7 +130,7 @@ storeFile=../card_manager_release.keystore
 Pour une diffusion interne, générer l'APK :
 
 ```powershell
-flutter build apk --release
+flutter build apk --release --dart-define=CARD_ENV=production
 ```
 
 Le fichier est normalement créé ici :
@@ -162,7 +167,7 @@ Google Play Store est recommandée. Le fichier à préparer est alors un App
 Bundle :
 
 ```powershell
-flutter build appbundle --release
+flutter build appbundle --release --dart-define=CARD_ENV=production
 ```
 
 Le fichier généré est généralement :
