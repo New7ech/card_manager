@@ -82,7 +82,8 @@ lib/
                         # surveillance temps réel de users/{uid} (statut + rôle)
 firestore.rules         # Règles Firestore : SOURCE DE VÉRITÉ de toutes les garanties
 firestore.indexes.json  # Index composites (historique par carte/opérateur, purge des cartes)
-firestore_tests/        # Tests des règles sur l'émulateur (dev uniquement) : rules.test.js, batches.test.js
+firestore_orgs.rules    # Règles multi-organisations (lot 1B) : testées, PAS ENCORE utilisées ni déployées
+firestore_tests/        # Tests des deux jeux de règles sur l'émulateur (dev uniquement)
 ```
 
 Contrairement à d'autres projets de l'auteur (ex. DriveAuto, en Clean Architecture + Riverpod),
@@ -150,6 +151,26 @@ explicite. Une version Blaze (Cloud Functions + Telegram automatique) existe dan
   seul compteur encore tenu par le client) ; un admin ne modifie que `status`, `role` et la remise à
   zéro des `stats` d'un **autre** compte ; aucune suppression physique de profil.
 
+## 🏢 Organisations (`firestore_orgs.rules`, lot 1B)
+
+État transitoire : l'application lit encore les collections à la racine (`firestore.rules`). Elle
+passera à `orgs/{orgId}/…` au lot 1C, dans un **nouveau** projet Firebase ; `firestore.rules`
+disparaîtra alors. D'ici là, **toute correction d'une règle commune se fait dans les deux fichiers**.
+
+- Structure : `orgs/{orgId}/{members,usernames,invitations,batches,cards,print_events,`
+  `duplication_events,reports,activity_feed}`. `users/{uid}` ne garde que `orgId` et des dates.
+- L'organisation vient du **chemin**, les droits de `orgs/{orgId}/members/{uid}`. Jamais de champ
+  `orgId` à filtrer dans une requête, jamais de règle « collection group ».
+- Un compte = une organisation, définitive. Arrivée par invitation (12 caractères, 7 jours, un seul
+  usage) : fiche, `users/{uid}`, nom réservé et invitation utilisée dans une même transaction.
+- Super-admin (`platform_admins/{uid}`, ajouté hors de l'app) : crée et renomme les organisations,
+  invite des admins ; aucun accès aux lots, cartes, journaux ou membres. Il pourrait toutefois
+  s'inviter comme admin avec un autre compte : l'invitation et le membre restent alors visibles.
+- Tests : `suites/*.js` tournent sur les deux structures (`layouts.js`) ; `orgs_isolation.test.js`
+  est la matrice d'accès croisés avec sa contre-épreuve. **Toute nouvelle collection s'y ajoute.**
+- Limite Firestore (10 accès par opération, 20 par transaction) : `orgs_limits.test.js` garantit une
+  marge pour la confirmation de 6 cartes. Le relancer avant d'ajouter un `get`/`exists`.
+
 ## 🪪 Identification des cartes et historique central
 
 - Chaque carte d'étudiant est identifiée par un `CardIdentifier` :
@@ -197,7 +218,7 @@ compris retirées), `itemKeys` (cartes à imprimer), `reasons` (clé → motif d
 `cardCount`, `reprintCount`, `removedCount`, `confirmedKeys`, `confirmedCount`, dates serveur.
 Les transactions lisent le lot (ou le rapport final) **avant** de le créer : les règles autorisent
 donc la lecture d'un document inexistant (`resource == null`), qui ne révèle rien. Les tests de
-`firestore_tests/batches.test.js` reproduisent ces transactions telles que l'app les exécute.
+`firestore_tests/lot_client.js` reproduisent ces transactions telles que l'app les exécute.
 
 | De | Vers | Qui |
 |---|---|---|

@@ -3,7 +3,7 @@
   "private": true,
   "description": "Tests des regles Firestore sur l'emulateur (developpement uniquement).",
   "scripts": {
-    "test": "node --test --test-concurrency=1 *.test.js"
+    "test": "node --test --test-concurrency=3 *.test.js"
   },
   "devDependencies": {
     "@firebase/rules-unit-testing": "^5.0.0",
