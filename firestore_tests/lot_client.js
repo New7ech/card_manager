@@ -1,0 +1,121 @@
+// Écritures de lots identiques à celles de l'application (batch_backend.dart).
+const firebase = require('firebase/compat/app');
+require('firebase/compat/firestore');
+
+const ST = () => firebase.firestore.FieldValue.serverTimestamp();
+const key = (value) => `matricule_${encodeURIComponent(value)}`;
+
+let counter = 0;
+function newBatchId() {
+  counter++;
+  return `Lot${String(counter).padStart(4, '0')}${'x'.repeat(13)}`.slice(0, 20);
+}
+
+/** Document de lot tel que l'application le crée (validation). */
+function batchDoc(uid, ownerName, items) {
+  const toPrint = items.filter((i) => i.decision !== 'removed');
+  const reasons = {};
+  for (const i of items) if (i.decision === 'reprint') reasons[key(i.value)] = i.reason;
+  return {
+    ownerUid: uid,
+    ownerName,
+    status: 'controle',
+    items: items.map((i) => ({
+      key: key(i.value),
+      idType: 'matricule',
+      value: i.value,
+      decision: i.decision,
+      reason: i.reason ?? '',
+      printCountAtCheck: i.at ?? 0,
+    })),
+    itemKeys: toPrint.map((i) => key(i.value)),
+    reasons,
+    cardCount: toPrint.length,
+    reprintCount: Object.keys(reasons).length,
+    removedCount: items.length - toPrint.length,
+    confirmedKeys: [],
+    confirmedCount: 0,
+    createdAt: ST(),
+    updatedAt: ST(),
+  };
+}
+
+const newCards = (...values) => values.map((value) => ({ value, decision: 'new' }));
+
+/**
+ * Un paquet de confirmation, comme BatchService le fait : relit le lot et
+ * les cartes dans la transaction, écrit carte + événement par carte, puis
+ * le lot (et le rapport d'audit au dernier paquet).
+ */
+async function confirmChunk(client, actorUid, batchId, options = {}) {
+  const { size = 6, skipEvent, skipCard, skipReport } = options;
+  return client.runTransaction(async (tx) => {
+    const batchRef = client.doc(`batches/${batchId}`);
+    const b = (await tx.get(batchRef)).data();
+    const pending = b.itemKeys.filter((k) => !b.confirmedKeys.includes(k)).slice(0, size);
+    const snaps = await Promise.all(pending.map((k) => tx.get(client.doc(`cards/${k}`))));
+    const confirmedKeys = [...b.confirmedKeys, ...pending];
+    const complete = confirmedKeys.length === b.cardCount;
+
+    pending.forEach((k, i) => {
+      const snap = snaps[i];
+      const beforeCount = snap.exists ? snap.data().printCount : 0;
+      const reprint = beforeCount > 0;
+      const item = b.items.find((it) => it.key === k);
+      const first = snap.exists ? snap.data().firstPrintedAt : undefined;
+      if (!skipCard) {
+        tx.set(client.doc(`cards/${k}`), {
+          idType: 'matricule',
+          printCount: beforeCount + 1,
+          ...(snap.exists ? (first ? { firstPrintedAt: first } : {}) : { firstPrintedAt: ST() }),
+          lastPrintedAt: ST(),
+          lastPrintedByUid: b.ownerUid,
+          lastPrintedByName: b.ownerName,
+          lastBatchId: batchId,
+          hasOperator: true,
+        });
+      }
+      if (!skipEvent) {
+        tx.set(client.doc(`print_events/${batchId}_${k}`), {
+          batchId,
+          cardKey: k,
+          idType: 'matricule',
+          value: item.value,
+          kind: reprint ? 'reprint' : 'print',
+          reason: reprint ? b.reasons[k] ?? '' : '',
+          printIndex: beforeCount + 1,
+          operatorUid: b.ownerUid,
+          operatorName: b.ownerName,
+          confirmedByUid: actorUid,
+          createdAt: ST(),
+        });
+      }
+    });
+
+    const update = {
+      confirmedKeys,
+      confirmedCount: confirmedKeys.length,
+      status: complete ? 'impression_confirmee' : 'confirmation_en_cours',
+      updatedAt: ST(),
+    };
+    if (complete) {
+      update.confirmedAt = ST();
+      update.confirmedByUid = actorUid;
+      if (!skipReport) {
+        tx.set(client.doc(`reports/${batchId}_audit`), {
+          batchId,
+          kind: 'audit',
+          ownerUid: b.ownerUid,
+          ownerName: b.ownerName,
+          createdByUid: actorUid,
+          createdAt: ST(),
+          seenBy: [],
+        });
+      }
+    }
+    tx.update(batchRef, update);
+    return complete;
+  });
+}
+
+module.exports = { ST, key, newBatchId, batchDoc, newCards, confirmChunk };
