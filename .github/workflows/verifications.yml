@@ -3,9 +3,8 @@ name: Vérifications
 # Aucun secret, aucun accès à un vrai projet Firebase : émulateur et données
 # fictives uniquement.
 on:
+  # Chaque branche est vérifiée dès l'envoi, donc avant toute fusion.
   push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -49,7 +48,7 @@ jobs:
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
-          java-version: 21
+          java-version: 25 # minimum exigé par firebase-tools 16
       - run: npm --prefix firestore_tests ci
       - run: npx --yes firebase-tools@16.0.1 emulators:exec --only firestore --project demo-card-manager "npm --prefix firestore_tests test"
 

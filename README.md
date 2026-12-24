@@ -34,7 +34,7 @@ La production n'est jamais utilisée sans option explicite, et une version
 
 ## Développer sur l'émulateur
 
-Il faut Java 21, Node.js 22 et la version de Flutter indiquée dans `.fvmrc`.
+Il faut Java 25, Node.js 22 et la version de Flutter indiquée dans `.fvmrc`.
 
 ```powershell
 npx firebase-tools@16.0.1 emulators:start --only auth,firestore --project demo-card-manager
@@ -71,7 +71,7 @@ npx firebase-tools@16.0.1 emulators:exec --only firestore --project demo-card-ma
 ```
 
 GitHub Actions relance ces vérifications et compile l'APK de test à chaque
-demande de fusion (`.github/workflows/verifications.yml`).
+envoi de branche (`.github/workflows/verifications.yml`).
 
 ## Compiler pour la production
 
