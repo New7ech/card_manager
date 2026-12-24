@@ -2,9 +2,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
-import 'package:path_provider/path_provider.dart';
-
 import 'batch_state.dart';
+import 'local_data_directory.dart';
 import 'student_batch.dart';
 
 /// Brouillon « Classer carte d'étudiant » sauvegardé sur l'appareil, pour
@@ -79,7 +78,7 @@ String newBatchId() {
 
 class StudentDraftStore {
   static final StudentDraftStore instance = StudentDraftStore(
-    () => getApplicationSupportDirectory(),
+    localDataDirectory,
   );
 
   /// [directory] : dossier de sauvegarde (injectable pour les tests).

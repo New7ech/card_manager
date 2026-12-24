@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../core/services/app_environment.dart';
 import '../core/services/auth_service.dart';
 import 'register_screen.dart';
 
@@ -240,26 +241,30 @@ class _LoginScreenState extends State<LoginScreen> {
                                     ),
                             ),
                           ),
-                          const SizedBox(height: 12),
-                          SizedBox(
-                            width: double.infinity,
-                            height: 52,
-                            child: OutlinedButton.icon(
-                              style: OutlinedButton.styleFrom(
-                                foregroundColor: Colors.black87,
-                                side: BorderSide(color: Colors.grey.shade300),
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(16),
+                          if (AppEnvironment.current.googleSignInAvailable) ...[
+                            const SizedBox(height: 12),
+                            SizedBox(
+                              width: double.infinity,
+                              height: 52,
+                              child: OutlinedButton.icon(
+                                style: OutlinedButton.styleFrom(
+                                  foregroundColor: Colors.black87,
+                                  side: BorderSide(color: Colors.grey.shade300),
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(16),
+                                  ),
                                 ),
+                                icon: const Icon(Icons.account_circle_outlined),
+                                label: const Text(
+                                  'Continuer avec Google',
+                                  style: TextStyle(fontWeight: FontWeight.bold),
+                                ),
+                                onPressed: _isLoading
+                                    ? null
+                                    : _handleGoogleLogin,
                               ),
-                              icon: const Icon(Icons.account_circle_outlined),
-                              label: const Text(
-                                'Continuer avec Google',
-                                style: TextStyle(fontWeight: FontWeight.bold),
-                              ),
-                              onPressed: _isLoading ? null : _handleGoogleLogin,
                             ),
-                          ),
+                          ],
                           const SizedBox(height: 16),
                           Row(
                             mainAxisAlignment: MainAxisAlignment.center,

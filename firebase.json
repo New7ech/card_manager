@@ -1,13 +1,6 @@
 {
   "flutter": {
     "platforms": {
-      "android": {
-        "default": {
-          "projectId": "gestioncarte-8c596",
-          "appId": "1:989817367971:android:1fcfb3fe4137bfcd7a3e16",
-          "fileOutput": "android/app/google-services.json"
-        }
-      },
       "dart": {
         "lib/firebase_options.dart": {
           "projectId": "gestioncarte-8c596",
@@ -44,6 +37,9 @@
     ]
   },
   "emulators": {
+    "auth": {
+      "port": 9099
+    },
     "firestore": {
       "port": 8080
     },

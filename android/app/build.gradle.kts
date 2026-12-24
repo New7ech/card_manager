@@ -1,3 +1,4 @@
+import java.util.Base64
 import java.util.Properties
 
 val keystoreProperties = Properties()
@@ -8,13 +9,33 @@ if (keystorePropertiesFile.exists()) {
 
 plugins {
     id("com.android.application")
-    // START: FlutterFire Configuration
-    id("com.google.gms.google-services")
-    // END: FlutterFire Configuration
     id("kotlin-android")
     id("org.jetbrains.kotlin.plugin.compose")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id("dev.flutter.flutter-gradle-plugin")
+}
+
+// Même option que lib/core/services/app_environment.dart
+// (--dart-define=CARD_ENV=...), transmise par Flutter encodée en base64.
+val cardEnv: String = (project.findProperty("dart-defines") as String?)
+    .orEmpty()
+    .split(",")
+    .filter { it.isNotEmpty() }
+    .map { String(Base64.getDecoder().decode(it)) }
+    .lastOrNull { it.startsWith("CARD_ENV=") }
+    ?.substringAfter("=")
+    ?.ifEmpty { null }
+    ?: "emulateur"
+
+if (cardEnv !in setOf("emulateur", "test", "production")) {
+    throw GradleException("CARD_ENV inconnu : $cardEnv")
+}
+if (cardEnv == "emulateur" &&
+    gradle.startParameter.taskNames.any { it.contains("Release", ignoreCase = true) }
+) {
+    throw GradleException(
+        "Version release sans environnement : ajoutez --dart-define=CARD_ENV=test ou production.",
+    )
 }
 
 android {
@@ -29,6 +50,10 @@ android {
 
     defaultConfig {
         applicationId = "com.cardmanager.card_manager"
+        // Hors production : application distincte, installable à côté.
+        if (cardEnv != "production") applicationIdSuffix = ".$cardEnv"
+        manifestPlaceholders["appLabel"] =
+            if (cardEnv == "production") "card_manager" else "Cartes ${cardEnv.uppercase()}"
         minSdk = 24 // Requis pour PdfRenderer et Tesseract
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode

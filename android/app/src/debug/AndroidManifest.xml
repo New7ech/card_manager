@@ -4,4 +4,6 @@
          to allow setting breakpoints, to provide hot reload, etc.
     -->
     <uses-permission android:name="android.permission.INTERNET"/>
+    <!-- Émulateurs Firebase locaux en HTTP : version debug uniquement. -->
+    <application android:usesCleartextTraffic="true" />
 </manifest>

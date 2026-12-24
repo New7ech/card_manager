@@ -37,6 +37,7 @@ Outil interne utilisé par des employés pour :
 | Persistance | Journal d'activité détaillé **100% local** dans `app_db.json` (chemin via `path_provider` → `getApplicationSupportDirectory()`), lu/écrit par `DatabaseService` (singleton `.instance`). Brouillon de lot local `brouillon_lot_etudiant.json` (`StudentDraftStore`). Firestore : `users`, `cards`, `batches`, `print_events`, `duplication_events`, `reports`, `activity_feed` (index dans `firestore.indexes.json`). Pas de Hive, pas de SQLite. |
 | Authentification | Firebase Auth via `AuthService` (singleton `.instance`) : Email/Password avec email synthétique déterministe `${username.trim().toLowerCase()}@cardmanager.internal`, et connexion Google via `google_sign_in`. La session est restaurée par Firebase Auth (`currentUser` / `authStateChanges()`), sans expiration 24h maison. |
 | Cloud / backend | Firebase Auth + Firestore uniquement, **formule Spark (gratuite)**. Pas de Cloud Functions, pas d'API REST. Les écritures sensibles sont des **transactions Firestore** (`FirestoreBatchBackend`, `AuthService.changeUserRole`) dont chaque étape est validée par `firestore.rules`. L'application n'appelle jamais Telegram : les rapports sont partagés manuellement par les admins. |
+| Environnements | `AppEnvironment.current` (`app_environment.dart`), choisi par `--dart-define=CARD_ENV=emulateur\|test\|production`. **Défaut : émulateur local**, jamais la production. `android/app/build.gradle.kts` lit la même option (suffixe d'identifiant et libellé hors production, release sans environnement refusée). Pas de `google-services.json` : Firebase est initialisé uniquement depuis Dart. |
 | OCR | Pont natif Android via `MethodChannel('com.cardmanager.card_manager/ocr')` (traitement Kotlin + Tesseract côté natif, hors du code Dart). |
 | PDF | Packages `pdf` (génération) + `pdfx` (rendu/preview). |
 | Sélection de fichiers | `image_picker`, `file_picker`. |
@@ -49,6 +50,8 @@ Outil interne utilisé par des employés pour :
 lib/
 ├── core/services/     # Singletons métier, appelés directement depuis les écrans (pas d'injection de dépendances) :
 │   ├── auth_service.dart        # AuthService.instance — Firebase Auth + profils Firestore, profileChanges, requirePermission, changeUserRole
+│   ├── app_environment.dart     # AppEnvironment.current — projet Firebase, émulateurs, identifiant Google, bandeau
+│   ├── local_data_directory.dart # localDataDirectory() — dossier local, séparé hors production
 │   ├── role_policy.dart         # AppRole / AppAction / RolePolicy — matrice des droits (Dart pur, testable)
 │   ├── card_identifier.dart     # CardIdentifier — matricule/QR/code-barres normalisé, clé cards/{key}
 │   ├── print_history_service.dart # PrintHistoryService — lecture de cards/{key} SUR LE SERVEUR uniquement
@@ -333,14 +336,14 @@ L'ouverture du panneau lance la purge de rétention.
 
 ```bash
 flutter pub get
-flutter run
-flutter build apk --release
+flutter run                      # émulateur local (voir README.md)
+node outils/comptes_fictifs.mjs  # comptes fictifs dans l'émulateur
+flutter build apk --release --dart-define=CARD_ENV=production
 flutter test
-flutter analyze
+flutter analyze --no-fatal-infos
 
 # Publication des règles et index (formule gratuite, aucune carte requise)
-firebase use gestioncarte-8c596
-firebase deploy --only firestore:rules,firestore:indexes
+firebase deploy -P production --only firestore:rules,firestore:indexes
 
 # Règles Firestore sur l'émulateur (Java requis), comptes fictifs
 npm --prefix firestore_tests install
@@ -349,6 +352,10 @@ firebase emulators:exec --only firestore --project demo-card-manager "npm --pref
 
 ## 📝 Règles pour les agents IA
 
+- Ne jamais utiliser `CARD_ENV=production` ni `-P production` pour un essai : émulateur et données
+  fictives seulement. Ne pas réintroduire `google-services.json`.
+- Version de Flutter fixée dans `.fvmrc`, lue par la CI (`.github/workflows/verifications.yml`) ;
+  la changer avec `pubspec.lock` dans le même commit.
 - Respecter le style existant : commentaires et textes UI en français, `StatefulWidget`/`setState`
   uniquement (pas de nouvelle lib de state management).
 - Ne jamais committer de secrets (token Telegram, futures clés API tierces). Sur la formule

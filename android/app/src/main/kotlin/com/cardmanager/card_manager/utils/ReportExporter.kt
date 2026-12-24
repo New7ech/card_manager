@@ -62,7 +62,7 @@ object ReportExporter {
             }
 
             // Génération de l'Uri sécurisé via le FileProvider
-            val authority = "com.cardmanager.card_manager.fileprovider"
+            val authority = "${context.packageName}.fileprovider"
             val uri: Uri = FileProvider.getUriForFile(context, authority, cacheFile)
 
             // Lancement de l'intention de partage

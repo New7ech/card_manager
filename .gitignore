@@ -50,3 +50,9 @@ app.*.map.json
 node_modules/
 firebase-debug.log*
 firestore-debug.log*
+
+# Configuration du projet Firebase de test (modele : config/test.exemple.json)
+/config/test.json
+
+# Reintroduirait un projet Firebase fixe sur Android
+/android/app/google-services.json

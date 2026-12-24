@@ -1,7 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart' show kIsWeb;
-import 'package:path_provider/path_provider.dart';
+
+import 'local_data_directory.dart';
 
 /// Profil applicatif léger (source de vérité : Firebase Auth + Firestore
 /// `users/{uid}`). Aucun mot de passe n'est stocké localement.
@@ -130,7 +131,7 @@ class ActivityStats {
 
 class DatabaseService {
   static final DatabaseService instance = DatabaseService._internal(
-    getApplicationSupportDirectory,
+    localDataDirectory,
   );
   DatabaseService._internal(this._directory);
 
