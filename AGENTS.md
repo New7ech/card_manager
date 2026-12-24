@@ -355,7 +355,8 @@ firebase emulators:exec --only firestore --project demo-card-manager "npm --pref
 - Ne jamais utiliser `CARD_ENV=production` ni `-P production` pour un essai : émulateur et données
   fictives seulement. Ne pas réintroduire `google-services.json`.
 - Version de Flutter fixée dans `.fvmrc`, lue par la CI (`.github/workflows/verifications.yml`) ;
-  la changer avec `pubspec.lock` dans le même commit.
+  la changer avec `pubspec.lock` dans le même commit. Flutter 3.50 et plus refuse les versions
+  actuelles de Gradle, AGP et Kotlin : les mettre à jour d'abord.
 - Respecter le style existant : commentaires et textes UI en français, `StatefulWidget`/`setState`
   uniquement (pas de nouvelle lib de state management).
 - Ne jamais committer de secrets (token Telegram, futures clés API tierces). Sur la formule
