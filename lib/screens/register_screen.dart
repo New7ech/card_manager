@@ -1,9 +1,15 @@
 import 'package:flutter/material.dart';
-import '../core/services/app_environment.dart';
+import '../core/services/account_identity.dart';
 import '../core/services/auth_service.dart';
 
+/// Arrivée dans une organisation avec un code d'invitation. Il n'existe pas
+/// d'inscription libre.
 class RegisterScreen extends StatefulWidget {
-  const RegisterScreen({super.key});
+  /// Compte déjà connecté (Google, inscription interrompue) : seuls le code
+  /// et le nom sont demandés.
+  final bool signedIn;
+
+  const RegisterScreen({super.key, this.signedIn = false});
 
   @override
   State<RegisterScreen> createState() => _RegisterScreenState();
@@ -11,7 +17,9 @@ class RegisterScreen extends StatefulWidget {
 
 class _RegisterScreenState extends State<RegisterScreen> {
   final _formKey = GlobalKey<FormState>();
+  final _inviteController = TextEditingController();
   final _usernameController = TextEditingController();
+  final _emailController = TextEditingController();
   final _passwordController = TextEditingController();
   final _confirmPasswordController = TextEditingController();
 
@@ -36,7 +44,9 @@ class _RegisterScreenState extends State<RegisterScreen> {
   void dispose() {
     _passwordController.removeListener(_validatePassword);
     _confirmPasswordController.removeListener(_validatePassword);
+    _inviteController.dispose();
     _usernameController.dispose();
+    _emailController.dispose();
     _passwordController.dispose();
     _confirmPasswordController.dispose();
     super.dispose();
@@ -56,7 +66,8 @@ class _RegisterScreenState extends State<RegisterScreen> {
 
   Future<void> _handleRegister() async {
     if (!_formKey.currentState!.validate()) return;
-    if (!_hasMinLength || !_hasUppercase || !_hasNumber || !_passwordsMatch) {
+    if (!widget.signedIn &&
+        (!_hasMinLength || !_hasUppercase || !_hasNumber || !_passwordsMatch)) {
       _showSnackBar(
         "Le mot de passe ne respecte pas les criteres de securite.",
       );
@@ -67,40 +78,18 @@ class _RegisterScreenState extends State<RegisterScreen> {
       _isLoading = true;
     });
 
-    final username = _usernameController.text.trim();
-    final password = _passwordController.text;
-
-    final result = await AuthService.instance.register(username, password);
-
-    setState(() {
-      _isLoading = false;
-    });
-
-    if (!mounted) return;
-
-    if (result.success) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: const Text('Bienvenue, compte cree avec succes !'),
-          backgroundColor: Colors.green.shade800,
-          behavior: SnackBarBehavior.floating,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(10),
-          ),
-        ),
-      );
-      Navigator.of(context).popUntil((route) => route.isFirst);
-    } else {
-      _showSnackBar(result.message);
-    }
-  }
-
-  Future<void> _handleGoogleRegister() async {
-    setState(() {
-      _isLoading = true;
-    });
-
-    final result = await AuthService.instance.signInWithGoogle();
+    final auth = AuthService.instance;
+    final result = widget.signedIn
+        ? await auth.joinWithCurrentAccount(
+            invitation: _inviteController.text,
+            username: _usernameController.text,
+          )
+        : await auth.joinWithNewAccount(
+            invitation: _inviteController.text,
+            username: _usernameController.text,
+            password: _passwordController.text,
+            email: _emailController.text,
+          );
 
     if (!mounted) return;
     setState(() {
@@ -110,7 +99,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
     if (result.success) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: const Text('Bienvenue, connexion Google reussie !'),
+          content: Text(result.message),
           backgroundColor: Colors.green.shade800,
           behavior: SnackBarBehavior.floating,
           shape: RoundedRectangleBorder(
@@ -146,12 +135,14 @@ class _RegisterScreenState extends State<RegisterScreen> {
             size: 16,
           ),
           const SizedBox(width: 8),
-          Text(
-            label,
-            style: TextStyle(
-              color: isValid ? Colors.green.shade800 : Colors.grey.shade600,
-              fontSize: 12,
-              fontWeight: isValid ? FontWeight.w600 : FontWeight.normal,
+          Expanded(
+            child: Text(
+              label,
+              style: TextStyle(
+                color: isValid ? Colors.green.shade800 : Colors.grey.shade600,
+                fontSize: 12,
+                fontWeight: isValid ? FontWeight.w600 : FontWeight.normal,
+              ),
             ),
           ),
         ],
@@ -167,7 +158,8 @@ class _RegisterScreenState extends State<RegisterScreen> {
       appBar: AppBar(
         backgroundColor: Colors.transparent,
         elevation: 0,
-        leading: const BackButton(color: Colors.white),
+        automaticallyImplyLeading: false,
+        leading: widget.signedIn ? null : const BackButton(color: Colors.white),
       ),
       extendBodyBehindAppBar: true,
       body: Container(
@@ -190,7 +182,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
               children: [
                 const SizedBox(height: 40),
                 const Text(
-                  'Créer un compte',
+                  'Rejoindre une organisation',
                   style: TextStyle(
                     fontSize: 28,
                     fontWeight: FontWeight.bold,
@@ -200,7 +192,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
                 ),
                 const SizedBox(height: 6),
                 const Text(
-                  'Rejoignez notre gestionnaire de cartes',
+                  'Avec le code reçu de votre administrateur',
                   style: TextStyle(fontSize: 14, color: Colors.white70),
                 ),
                 const SizedBox(height: 32),
@@ -220,7 +212,23 @@ class _RegisterScreenState extends State<RegisterScreen> {
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           TextFormField(
+                            controller: _inviteController,
+                            autocorrect: false,
+                            decoration: InputDecoration(
+                              labelText: "Code d'invitation",
+                              prefixIcon: const Icon(Icons.vpn_key_outlined),
+                              border: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(16),
+                              ),
+                            ),
+                            validator: (v) => InviteCode.tryParse(v!) == null
+                                ? 'Exemple : organisation/ABCD-EFGH-2345'
+                                : null,
+                          ),
+                          const SizedBox(height: 16),
+                          TextFormField(
                             controller: _usernameController,
+                            autocorrect: false,
                             decoration: InputDecoration(
                               labelText: "Nom d'utilisateur",
                               prefixIcon: const Icon(Icons.person_outline),
@@ -228,106 +236,125 @@ class _RegisterScreenState extends State<RegisterScreen> {
                                 borderRadius: BorderRadius.circular(16),
                               ),
                             ),
-                            validator: (v) => v!.trim().isEmpty
-                                ? "Saisissez un nom d'utilisateur"
-                                : null,
+                            validator: (v) => usernameError(v!),
                           ),
                           const SizedBox(height: 16),
-                          TextFormField(
-                            controller: _passwordController,
-                            obscureText: _obscurePassword,
-                            decoration: InputDecoration(
-                              labelText: 'Mot de passe',
-                              prefixIcon: const Icon(Icons.lock_outline),
-                              suffixIcon: IconButton(
-                                icon: Icon(
-                                  _obscurePassword
-                                      ? Icons.visibility
-                                      : Icons.visibility_off,
+                          if (!widget.signedIn) ...[
+                            TextFormField(
+                              controller: _emailController,
+                              autocorrect: false,
+                              keyboardType: TextInputType.emailAddress,
+                              decoration: InputDecoration(
+                                labelText: 'Email (recommandé)',
+                                helperText:
+                                    'Seul moyen de retrouver un mot de passe oublié',
+                                prefixIcon: const Icon(Icons.mail_outline),
+                                border: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(16),
                                 ),
-                                onPressed: () {
-                                  setState(() {
-                                    _obscurePassword = !_obscurePassword;
-                                  });
-                                },
                               ),
-                              border: OutlineInputBorder(
-                                borderRadius: BorderRadius.circular(16),
-                              ),
+                              validator: (v) =>
+                                  v!.trim().isEmpty || isEmailValid(v)
+                                  ? null
+                                  : 'Adresse email invalide',
                             ),
-                          ),
-                          const SizedBox(height: 16),
-                          TextFormField(
-                            controller: _confirmPasswordController,
-                            obscureText: _obscureConfirmPassword,
-                            decoration: InputDecoration(
-                              labelText: 'Confirmer le mot de passe',
-                              prefixIcon: const Icon(Icons.lock_outline),
-                              suffixIcon: IconButton(
-                                icon: Icon(
-                                  _obscureConfirmPassword
-                                      ? Icons.visibility
-                                      : Icons.visibility_off,
-                                ),
-                                onPressed: () {
-                                  setState(() {
-                                    _obscureConfirmPassword =
-                                        !_obscureConfirmPassword;
-                                  });
-                                },
-                              ),
-                              border: OutlineInputBorder(
-                                borderRadius: BorderRadius.circular(16),
-                              ),
-                            ),
-                            validator: (v) {
-                              if (v != _passwordController.text) {
-                                return 'Les mots de passe ne correspondent pas';
-                              }
-                              return null;
-                            },
-                          ),
-                          const SizedBox(height: 16),
-
-                          // Real-time password check indicators
-                          Container(
-                            padding: const EdgeInsets.all(12),
-                            decoration: BoxDecoration(
-                              color: Colors.grey.shade100,
-                              borderRadius: BorderRadius.circular(12),
-                              border: Border.all(color: Colors.grey.shade300),
-                            ),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                const Text(
-                                  'Sécurité du mot de passe :',
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.bold,
-                                    color: Colors.black54,
+                            const SizedBox(height: 16),
+                            TextFormField(
+                              controller: _passwordController,
+                              obscureText: _obscurePassword,
+                              decoration: InputDecoration(
+                                labelText: 'Mot de passe',
+                                prefixIcon: const Icon(Icons.lock_outline),
+                                suffixIcon: IconButton(
+                                  icon: Icon(
+                                    _obscurePassword
+                                        ? Icons.visibility
+                                        : Icons.visibility_off,
                                   ),
+                                  onPressed: () {
+                                    setState(() {
+                                      _obscurePassword = !_obscurePassword;
+                                    });
+                                  },
                                 ),
-                                const SizedBox(height: 6),
-                                _buildValidationIndicator(
-                                  'Au moins 8 caractères',
-                                  _hasMinLength,
+                                border: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(16),
                                 ),
-                                _buildValidationIndicator(
-                                  'Au moins 1 majuscule',
-                                  _hasUppercase,
-                                ),
-                                _buildValidationIndicator(
-                                  'Au moins 1 chiffre',
-                                  _hasNumber,
-                                ),
-                                _buildValidationIndicator(
-                                  'Confirmation identique',
-                                  _passwordsMatch,
-                                ),
-                              ],
+                              ),
                             ),
-                          ),
+                            const SizedBox(height: 16),
+                            TextFormField(
+                              controller: _confirmPasswordController,
+                              obscureText: _obscureConfirmPassword,
+                              decoration: InputDecoration(
+                                labelText: 'Confirmer le mot de passe',
+                                prefixIcon: const Icon(Icons.lock_outline),
+                                suffixIcon: IconButton(
+                                  icon: Icon(
+                                    _obscureConfirmPassword
+                                        ? Icons.visibility
+                                        : Icons.visibility_off,
+                                  ),
+                                  onPressed: () {
+                                    setState(() {
+                                      _obscureConfirmPassword =
+                                          !_obscureConfirmPassword;
+                                    });
+                                  },
+                                ),
+                                border: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(16),
+                                ),
+                              ),
+                              validator: (v) {
+                                if (v != _passwordController.text) {
+                                  return 'Les mots de passe ne correspondent pas';
+                                }
+                                return null;
+                              },
+                            ),
+                            const SizedBox(height: 16),
+
+                            // Real-time password check indicators
+                            Container(
+                              padding: const EdgeInsets.all(12),
+                              decoration: BoxDecoration(
+                                color: Colors.grey.shade100,
+                                borderRadius: BorderRadius.circular(12),
+                                border: Border.all(color: Colors.grey.shade300),
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  const Text(
+                                    'Sécurité du mot de passe :',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.bold,
+                                      color: Colors.black54,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 6),
+                                  _buildValidationIndicator(
+                                    'Au moins 8 caractères',
+                                    _hasMinLength,
+                                  ),
+                                  _buildValidationIndicator(
+                                    'Au moins 1 majuscule',
+                                    _hasUppercase,
+                                  ),
+                                  _buildValidationIndicator(
+                                    'Au moins 1 chiffre',
+                                    _hasNumber,
+                                  ),
+                                  _buildValidationIndicator(
+                                    'Confirmation identique',
+                                    _passwordsMatch,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
                           const SizedBox(height: 24),
 
                           SizedBox(
@@ -348,7 +375,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
                                       color: Colors.white,
                                     )
                                   : const Text(
-                                      "S'inscrire",
+                                      'Rejoindre',
                                       style: TextStyle(
                                         fontSize: 16,
                                         fontWeight: FontWeight.bold,
@@ -356,44 +383,18 @@ class _RegisterScreenState extends State<RegisterScreen> {
                                     ),
                             ),
                           ),
-                          if (AppEnvironment.current.googleSignInAvailable) ...[
-                            const SizedBox(height: 12),
-                            SizedBox(
-                              width: double.infinity,
-                              height: 52,
-                              child: OutlinedButton.icon(
-                                style: OutlinedButton.styleFrom(
-                                  foregroundColor: Colors.black87,
-                                  side: BorderSide(color: Colors.grey.shade300),
-                                  shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(16),
-                                  ),
-                                ),
-                                icon: const Icon(Icons.account_circle_outlined),
-                                label: const Text(
-                                  'Creer avec Google',
-                                  style: TextStyle(fontWeight: FontWeight.bold),
-                                ),
-                                onPressed: _isLoading
-                                    ? null
-                                    : _handleGoogleRegister,
-                              ),
-                            ),
-                          ],
                           const SizedBox(height: 16),
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: [
-                              const Text("Déjà inscrit ?"),
-                              TextButton(
-                                onPressed: () {
-                                  Navigator.of(
-                                    context,
-                                  ).pop(); // Go back to login
-                                },
-                                child: const Text("Se connecter"),
-                              ),
-                            ],
+                          TextButton(
+                            onPressed: _isLoading
+                                ? null
+                                : widget.signedIn
+                                ? AuthService.instance.logout
+                                : () => Navigator.of(context).pop(),
+                            child: Text(
+                              widget.signedIn
+                                  ? 'Se déconnecter'
+                                  : "J'ai déjà un compte",
+                            ),
                           ),
                         ],
                       ),

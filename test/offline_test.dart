@@ -82,6 +82,24 @@ void main() {
   });
 
   group('StudentDraftStore', () {
+    test('un autre compte ne voit ni n\'efface le brouillon', () async {
+      final a = StudentDraftStore(() async => tempDir, account: 'uid-a');
+      final b = StudentDraftStore(() async => tempDir, account: 'uid-b');
+      await a.save(
+        StudentBatchDraft(sourcePaths: files.map((f) => f.path).toList()),
+      );
+      expect(await b.load(), isNull);
+      await b.clear();
+      expect((await a.load())!.sourcePaths, hasLength(files.length));
+    });
+
+    test('le magasin suit le compte connecte', () {
+      final current = StudentDraftStore.instance;
+      expect(StudentDraftStore.instance, same(current));
+      AuthService.instance.setCurrentUserForTest(null);
+      expect(StudentDraftStore.instance, isNot(same(current)));
+    });
+
     test('sauvegarde et reprise : identifiants et retraits conserves, '
         'historique a revérifier', () async {
       final draft = StudentBatchDraft(

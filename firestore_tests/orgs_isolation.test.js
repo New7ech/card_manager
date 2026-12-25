@@ -11,7 +11,7 @@ const { readRules, initialize, scopeTo } = require('./layouts');
 const { ST, key, newBatchId, batchDoc, newCards, confirmChunk } = require('./lot_client');
 
 const { Timestamp } = firebase.firestore;
-const RULES = readRules('firestore_orgs.rules');
+const RULES = readRules('firestore.rules');
 const DAY = 24 * 3600 * 1000;
 const old = () => Timestamp.fromMillis(Date.now() - 130 * DAY);
 const inDays = (n) => Timestamp.fromMillis(Date.now() + n * DAY);

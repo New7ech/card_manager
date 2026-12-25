@@ -1,5 +1,6 @@
 // Tests des règles Firestore sur l'émulateur, avec des comptes fictifs.
-// Suite commune aux deux structures (voir layouts.js).
+// Les chemins sont ceux d'une organisation (`users/x` = `orgs/A/members/x`,
+// voir layouts.js).
 // Lancement depuis la racine du dépôt :
 //   firebase emulators:exec --only firestore --project demo-card-manager "npm --prefix firestore_tests test"
 const { describe, test, before, after, beforeEach } = require('node:test');
@@ -89,43 +90,7 @@ describe('users : lecture', () => {
   });
 });
 
-// Avec des organisations, l'inscription passe par une invitation : voir
-// orgs.test.js.
-describe('users : creation du profil', { skip: !layout.openSignup }, () => {
-  const profile = (uid, extra = {}) => ({
-    uid,
-    username: 'nouveau',
-    status: 'active',
-    provider: 'password',
-    createdAt: FieldValue.serverTimestamp(),
-    lastLoginAt: FieldValue.serverTimestamp(),
-    updatedAt: FieldValue.serverTimestamp(),
-    ...extra,
-  });
-
-  test('inscription : profil actif sans role accepte', async () => {
-    await assertSucceeds(db('nouveau').doc('users/nouveau').set(profile('nouveau')));
-  });
-
-  test('inscription : impossible de s\'attribuer un role', async () => {
-    for (const role of ['user', 'admin', 'imprimerie']) {
-      await assertFails(db('nouveau').doc('users/nouveau').set(profile('nouveau', { role })));
-    }
-  });
-
-  test('inscription : impossible de se creer des compteurs ou un statut', async () => {
-    await assertFails(
-      db('nouveau').doc('users/nouveau').set(profile('nouveau', { stats: { classement: 99 } })),
-    );
-    await assertFails(
-      db('nouveau').doc('users/nouveau').set(profile('nouveau', { status: 'blocked' })),
-    );
-  });
-
-  test('personne ne cree le profil d\'un autre, meme un admin', async () => {
-    await assertFails(db('admin1').doc('users/autre').set(profile('autre')));
-  });
-});
+// Inscription : uniquement par invitation, voir orgs.test.js.
 
 describe('users : role (attribue par un admin, jamais par soi-meme)', () => {
   test('un utilisateur ne peut pas modifier son propre role', async () => {

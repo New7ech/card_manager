@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:share_plus/share_plus.dart';
 
 import '../core/services/auth_service.dart';
+import '../core/services/org_paths.dart';
 import '../core/services/report_text.dart';
 
 /// Onglet « Rapports » du panneau admin (formule gratuite, sans serveur) :
@@ -19,7 +20,7 @@ class AdminReportsTab extends StatefulWidget {
 }
 
 class _AdminReportsTabState extends State<AdminReportsTab> {
-  FirebaseFirestore get _db => FirebaseFirestore.instance;
+  final OrgPaths _org = OrgPaths.current;
 
   String get _myUid => AuthService.instance.currentUser?.id ?? '';
 
@@ -27,13 +28,12 @@ class _AdminReportsTabState extends State<AdminReportsTab> {
 
   Future<String> _loadText(Map<String, dynamic> report) async {
     final batchId = report['batchId'] as String;
-    final batchSnap = await _db.collection('batches').doc(batchId).get();
+    final batchSnap = await _org.batches.doc(batchId).get();
     final batch = batchSnap.data();
     if (batch == null) {
       return 'Lot $batchId introuvable (purge apres 4 mois ?).';
     }
-    final events = await _db
-        .collection('print_events')
+    final events = await _org.printEvents
         .where('batchId', isEqualTo: batchId)
         .get();
     return buildBatchReport(
@@ -49,8 +49,7 @@ class _AdminReportsTabState extends State<AdminReportsTab> {
   Future<void> _open(String reportId, Map<String, dynamic> report) async {
     final seenBy = List<String>.from(report['seenBy'] as List? ?? []);
     if (!seenBy.contains(_myUid)) {
-      _db
-          .collection('reports')
+      _org.reports
           .doc(reportId)
           .update({
             'seenBy': FieldValue.arrayUnion([_myUid]),
@@ -120,8 +119,7 @@ class _AdminReportsTabState extends State<AdminReportsTab> {
         ),
         const SizedBox(height: 16),
         StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-          stream: _db
-              .collection('reports')
+          stream: _org.reports
               .orderBy('createdAt', descending: true)
               .limit(50)
               .snapshots(),

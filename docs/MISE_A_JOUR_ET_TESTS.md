@@ -27,6 +27,10 @@ de l'établissement.
 Créer également au minimum trois comptes de test : un administrateur et deux
 utilisateurs standards. Ne jamais diffuser leurs mots de passe.
 
+> **Production fermée dans cette version** : les données doivent d'abord être
+> migrées vers les organisations (lot 1G). Les commandes de production
+> ci-dessous ne s'appliquent qu'après cette migration.
+
 ## Environnements Firebase
 
 Pour éviter tout risque sur les vrais comptes, séparer les environnements :
@@ -64,7 +68,8 @@ Les parcours ci-dessous créent des données : les vérifier avec une version
 `test`, jamais avec l'APK de production. Installer cette version sur au moins un téléphone Android et
 vérifier manuellement :
 
-- l'inscription, la connexion et la déconnexion ;
+- l'arrivée avec un code d'invitation, la connexion par nom ou email, le mot de
+  passe oublié et la déconnexion ;
 - le classement de plusieurs cartes et l'ouverture du PDF A4 généré ;
 - la détection et le déplacement des doublons ;
 - la duplication d'une carte avec différents nombres de copies ;

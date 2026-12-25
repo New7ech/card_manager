@@ -1,6 +1,7 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 
 import 'auth_service.dart';
+import 'org_paths.dart';
 import 'role_policy.dart';
 
 /// Rétention des données (décision : 4 mois), formule gratuite : la purge
@@ -24,36 +25,29 @@ class RetentionService {
   static const int _marginDays = 1;
   static const int _page = 200;
 
-  bool _doneThisSession = false;
-
-  static const _purged = [
-    ('batches', 'updatedAt'),
-    ('print_events', 'createdAt'),
-    ('duplication_events', 'createdAt'),
-    ('reports', 'createdAt'),
-    ('activity_feed', 'timestamp'),
-  ];
+  /// Organisations déjà purgées depuis le lancement de l'application.
+  final Set<String> _done = {};
 
   /// Purge une fois par session. N'échoue jamais (nouvelle tentative à la
   /// prochaine ouverture). Retourne le nombre de documents traités.
   Future<int> purgeExpiredOncePerSession() async {
-    if (_doneThisSession) return 0;
     if (!RolePolicy.can(
       AuthService.instance.currentUser?.role,
       AppAction.administration,
     )) {
       return 0;
     }
-    _doneThisSession = true;
+    final org = OrgPaths.current;
+    if (!_done.add(org.orgId)) return 0;
     try {
-      return await _purge();
+      return await _purge(org);
     } catch (_) {
-      _doneThisSession = false;
+      _done.remove(org.orgId);
       return 0;
     }
   }
 
-  Future<int> _purge() async {
+  Future<int> _purge(OrgPaths org) async {
     final db = FirebaseFirestore.instance;
     final cutoff = Timestamp.fromDate(
       DateTime.now().subtract(
@@ -62,10 +56,16 @@ class RetentionService {
     );
     var total = 0;
 
-    for (final (collection, field) in _purged) {
+    final purged = [
+      (org.batches, 'updatedAt'),
+      (org.printEvents, 'createdAt'),
+      (org.duplicationEvents, 'createdAt'),
+      (org.reports, 'createdAt'),
+      (org.activityFeed, 'timestamp'),
+    ];
+    for (final (collection, field) in purged) {
       for (var round = 0; round < 10; round++) {
-        final snap = await db
-            .collection(collection)
+        final snap = await collection
             .where(field, isLessThan: cutoff)
             .limit(_page)
             .get();
@@ -80,8 +80,7 @@ class RetentionService {
     }
 
     for (var round = 0; round < 10; round++) {
-      final snap = await db
-          .collection('cards')
+      final snap = await org.cards
           .where('hasOperator', isEqualTo: true)
           .where('lastPrintedAt', isLessThan: cutoff)
           .limit(_page)

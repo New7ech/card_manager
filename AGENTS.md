@@ -34,8 +34,8 @@ Outil interne utilisé par des employés pour :
 | Domaine | Détail |
 |---|---|
 | State management | **Aucun package dédié.** `StatefulWidget` + `setState()` partout. Ne pas introduire Riverpod, Provider, Bloc ou GetX sans demande explicite — ce serait un changement d'architecture majeur non sollicité. |
-| Persistance | Journal d'activité détaillé **100% local** dans `app_db.json` (chemin via `path_provider` → `getApplicationSupportDirectory()`), lu/écrit par `DatabaseService` (singleton `.instance`). Brouillon de lot local `brouillon_lot_etudiant.json` (`StudentDraftStore`). Firestore : `users`, `cards`, `batches`, `print_events`, `duplication_events`, `reports`, `activity_feed` (index dans `firestore.indexes.json`). Pas de Hive, pas de SQLite. |
-| Authentification | Firebase Auth via `AuthService` (singleton `.instance`) : Email/Password avec email synthétique déterministe `${username.trim().toLowerCase()}@cardmanager.internal`, et connexion Google via `google_sign_in`. La session est restaurée par Firebase Auth (`currentUser` / `authStateChanges()`), sans expiration 24h maison. |
+| Persistance | Journal d'activité détaillé **100% local** dans `app_db_{orgId}.json` (chemin via `path_provider` → `getApplicationSupportDirectory()`), lu/écrit par `DatabaseService` (singleton `.instance`). Brouillon de lot local `brouillon_lot_etudiant_{uid}.json` (`StudentDraftStore`, un par compte). Firestore : tout sous `orgs/{orgId}`, voir « Organisations » (index dans `firestore.indexes.json`). Pas de Hive, pas de SQLite. |
+| Authentification | Firebase Auth via `AuthService` (singleton `.instance`) : Email/Password avec le vrai email, ou à défaut une adresse technique `nom@{orgId}.cardmanager.internal` ; et connexion Google via `google_sign_in`. La session est restaurée par Firebase Auth (`currentUser` / `authStateChanges()`), sans expiration 24h maison. |
 | Cloud / backend | Firebase Auth + Firestore uniquement, **formule Spark (gratuite)**. Pas de Cloud Functions, pas d'API REST. Les écritures sensibles sont des **transactions Firestore** (`FirestoreBatchBackend`, `AuthService.changeUserRole`) dont chaque étape est validée par `firestore.rules`. L'application n'appelle jamais Telegram : les rapports sont partagés manuellement par les admins. |
 | Environnements | `AppEnvironment.current` (`app_environment.dart`), choisi par `--dart-define=CARD_ENV=emulateur\|test\|production`. **Défaut : émulateur local**, jamais la production. `android/app/build.gradle.kts` lit la même option (suffixe d'identifiant et libellé hors production, release sans environnement refusée). Pas de `google-services.json` : Firebase est initialisé uniquement depuis Dart. |
 | OCR | Pont natif Android via `MethodChannel('com.cardmanager.card_manager/ocr')` (traitement Kotlin + Tesseract côté natif, hors du code Dart). |
@@ -50,6 +50,10 @@ Outil interne utilisé par des employés pour :
 lib/
 ├── core/services/     # Singletons métier, appelés directement depuis les écrans (pas d'injection de dépendances) :
 │   ├── auth_service.dart        # AuthService.instance — Firebase Auth + profils Firestore, profileChanges, requirePermission, changeUserRole
+│   ├── org_paths.dart           # OrgPaths.current / RootPaths — SEUL endroit où un chemin Firestore est écrit
+│   ├── account_identity.dart    # Noms, adresses techniques, InviteCode (Dart pur)
+│   ├── organisation_service.dart # OrganisationService — invitations ; création d'organisation (super-admin)
+│   ├── last_organisation.dart   # Dernière organisation saisie à la connexion
 │   ├── app_environment.dart     # AppEnvironment.current — projet Firebase, émulateurs, identifiant Google, bandeau
 │   ├── local_data_directory.dart # localDataDirectory() — dossier local, séparé hors production
 │   ├── role_policy.dart         # AppRole / AppAction / RolePolicy — matrice des droits (Dart pur, testable)
@@ -68,7 +72,11 @@ lib/
 │   ├── pdf_service.dart         # Génération des planches PDF (traçabilité du lot dans les propriétés du fichier)
 │   └── file_service.dart
 ├── screens/            # Écrans (StatefulWidget), pas de séparation domain/data/presentation :
-│   ├── login_screen.dart / register_screen.dart
+│   ├── login_screen.dart / register_screen.dart # connexion / arrivée avec un code d'invitation
+│   ├── session_gate.dart        # SessionGate — users/{uid} → organisation, invitation ou super-admin
+│   ├── my_account_screen.dart   # « Mon compte » : mot de passe, email de récupération
+│   ├── admin_invitations_tab.dart / invitation_dialog.dart # Onglet « Invitations », code à partager
+│   ├── platform_screen.dart     # Super-admin : organisations et leurs admins
 │   ├── home_screen.dart         # Contient MainMenuScreen (menu filtré par rôle + zone Maintenance admin)
 │   ├── role_guard.dart          # RoleGuard — garde de route, réévaluée en temps réel
 │   ├── student_batch_screen.dart # « Classer carte d'étudiant » : identification, historique, décisions, cycle du lot
@@ -78,12 +86,11 @@ lib/
 │   ├── admin_reports_tab.dart   # Onglet admin « Rapports » : rapports d'audit et finaux, lecture, partage
 │   ├── traceability_notice.dart # Mention de transparence (icône « Traçabilité » du menu)
 │   └── admin_screen.dart        # Panneau d'administration (TabBarView)
-└── main.dart           # Point d'entrée : init Firebase, init DatabaseService, routage via Firebase Auth,
-                        # surveillance temps réel de users/{uid} (statut + rôle)
+└── main.dart           # Point d'entrée : init Firebase, routage via Firebase Auth et SessionGate,
+                        # surveillance temps réel de orgs/{orgId}/members/{uid} (statut + rôle)
 firestore.rules         # Règles Firestore : SOURCE DE VÉRITÉ de toutes les garanties
 firestore.indexes.json  # Index composites (historique par carte/opérateur, purge des cartes)
-firestore_orgs.rules    # Règles multi-organisations (lot 1B) : testées, PAS ENCORE utilisées ni déployées
-firestore_tests/        # Tests des deux jeux de règles sur l'émulateur (dev uniquement)
+firestore_tests/        # Tests des règles sur l'émulateur (dev uniquement)
 ```
 
 Contrairement à d'autres projets de l'auteur (ex. DriveAuto, en Clean Architecture + Riverpod),
@@ -93,40 +100,28 @@ Functions (formule Blaze payante), d'API REST, Riverpod ni Clean Architecture sa
 explicite. Une version Blaze (Cloud Functions + Telegram automatique) existe dans l'historique git
 (commit `fc03b78` et suivants) si le projet change un jour de formule.
 
-## 🔐 Modèle utilisateur (Firebase Auth + Firestore `users/{uid}`)
+## 🔐 Modèle utilisateur (Firebase Auth + Firestore)
 
-- Identité Firebase Auth Email/Password avec email synthétique déterministe :
-  `${username.trim().toLowerCase()}@cardmanager.internal`
-- Identité Firebase Auth Google pour les utilisateurs qui choisissent "Continuer avec Google".
-- Profil Firestore `users/{uid}` :
-  - `username`
-  - `email` optionnel pour les comptes Google
-  - `role` : `'admin'` | `'imprimerie'` | `'user'` ; **absent à l'inscription**. Rôle absent ou
-    inconnu = aucun accès métier (message « Aucun role n'est attribue… »). Le champ `role` n'est
-    écrit que par un admin actif, sur le compte d'un autre (`AuthService.changeUserRole`), ou à
-    la main dans la console Firebase.
-  - `status` : `'active'` | `'blocked'` | `'deleted'`
-  - `provider` optionnel (ex. `'google.com'`)
-  - `createdAt` : `FieldValue.serverTimestamp()`
-- Aucun mot de passe n'est stocké sur l'appareil ; Firebase Auth le gère côté serveur. `bcrypt` et
-  les comptes locaux ont été retirés : au démarrage, `DatabaseService.init` réécrit un ancien
-  `app_db.json` sans sa clé `users` (hachages bcrypt), en conservant journaux et statistiques.
-- `DatabaseService.User` (`id`, `username`, `role`, `status`, `createdAt`) n'est qu'un modèle
-  applicatif léger pour l'UI ; la source de vérité est Firestore `users/{uid}`.
-- Le premier administrateur est promu manuellement depuis la console Firebase en éditant le champ
-  `role` du document Firestore `users/{uid}` à `'admin'` ; il n'existe plus d'écran dédié de
-  configuration initiale.
-- Le point d'entrée écoute en temps réel `users/{uid}` pour la session courante : si le document
-  disparaît par sécurité, si `status != 'active'` (`'blocked'`, `'deleted'`, autre statut), ou si
-  l'écoute est refusée, l'app déconnecte l'utilisateur et revient à l'écran de connexion avec un
-  message explicite. Un changement de rôle est répercuté immédiatement : retour au menu principal
-  (reconstruit selon le nouveau rôle) et message.
-
-> **Inscription = session immédiate, sans rôle.** Un nouveau compte est créé `active` mais **sans
-> rôle** : il voit seulement le message « aucun rôle attribué » jusqu'à ce qu'un admin lui en
-> attribue un (onglet Utilisateurs, « Aucun (a attribuer) »). Les statuts `'blocked'` et
-> `'deleted'` sont des décisions d'administration qui provoquent la déconnexion temps réel du
-> compte concerné.
+- `users/{uid}` ne contient que `orgId` et des dates : il dit à quelle organisation appartient le
+  compte. Il n'est jamais modifiable vers une autre organisation.
+- `orgs/{orgId}/members/{uid}` est la fiche du membre et la **source de vérité** des droits :
+  `username`, `email` facultatif, `role` (`'admin'` | `'imprimerie'` | `'user'`), `status`
+  (`'active'` | `'blocked'` | `'deleted'`), `provider`, `inviteCode`, dates. Le rôle vient de
+  l'invitation ; seul un admin actif le change ensuite, sur le compte d'un autre
+  (`AuthService.changeUserRole`).
+- Un nom d'utilisateur est unique **dans son organisation** (`usernames/{nom}`). La connexion se
+  fait par email, ou par nom + organisation (`loginEmail`).
+- **Pas d'inscription libre** : on arrive avec un code `organisation/ABCD-EFGH-2345`
+  (`AuthService.joinWithNewAccount`, ou `joinWithCurrentAccount` pour un compte déjà connecté).
+- Mot de passe oublié : par email seulement. Sans email, l'admin renvoie une invitation ; l'ancien
+  nom reste réservé.
+- Aucun mot de passe n'est stocké sur l'appareil. `DatabaseService.User` n'est qu'un modèle léger
+  pour l'UI.
+- Session : `SessionGate` lit `users/{uid}` puis `AuthService.openSession` ouvre l'organisation
+  (`OrgPaths`, journal et brouillon locaux). `_BlockWatcher` écoute ensuite la fiche du membre :
+  disparue, non active ou illisible = déconnexion avec un message ; rôle changé = retour au menu.
+- Dans une transaction, ne pas compter sur une exception Dart pour transporter un motif : sur le web
+  Firestore ne la rend pas telle quelle (voir `refuse` dans `_join`).
 
 ### Rôles et droits (`RolePolicy`)
 
@@ -151,14 +146,15 @@ explicite. Une version Blaze (Cloud Functions + Telegram automatique) existe dan
   seul compteur encore tenu par le client) ; un admin ne modifie que `status`, `role` et la remise à
   zéro des `stats` d'un **autre** compte ; aucune suppression physique de profil.
 
-## 🏢 Organisations (`firestore_orgs.rules`, lot 1B)
+## 🏢 Organisations
 
-État transitoire : l'application lit encore les collections à la racine (`firestore.rules`). Elle
-passera à `orgs/{orgId}/…` au lot 1C, dans un **nouveau** projet Firebase ; `firestore.rules`
-disparaîtra alors. D'ici là, **toute correction d'une règle commune se fait dans les deux fichiers**.
+**Ne pas publier ces règles dans `gestioncarte-8c596`** : ses données sont encore à la racine et
+l'application en service perdrait tout accès. `AppEnvironment.productionOpen` reste `false` tant que
+la migration vers le nouveau projet Firebase (lot 1G) n'est pas faite.
 
 - Structure : `orgs/{orgId}/{members,usernames,invitations,batches,cards,print_events,`
   `duplication_events,reports,activity_feed}`. `users/{uid}` ne garde que `orgId` et des dates.
+- Aucun `.collection(` ni chemin de document hors de `org_paths.dart` (`test/org_paths_test.dart`).
 - L'organisation vient du **chemin**, les droits de `orgs/{orgId}/members/{uid}`. Jamais de champ
   `orgId` à filtrer dans une requête, jamais de règle « collection group ».
 - Un compte = une organisation, définitive. Arrivée par invitation (12 caractères, 7 jours, un seul
@@ -166,7 +162,9 @@ disparaîtra alors. D'ici là, **toute correction d'une règle commune se fait d
 - Super-admin (`platform_admins/{uid}`, ajouté hors de l'app) : crée et renomme les organisations,
   invite des admins ; aucun accès aux lots, cartes, journaux ou membres. Il pourrait toutefois
   s'inviter comme admin avec un autre compte : l'invitation et le membre restent alors visibles.
-- Tests : `suites/*.js` tournent sur les deux structures (`layouts.js`) ; `orgs_isolation.test.js`
+- Le cache hors ligne de Firestore n'est pas vidé à la déconnexion : aucun écran ne montre les
+  données d'une autre organisation, mais elles restent sur le disque (à traiter au lot 1E).
+- Tests : `suites/*.js` écrivent les chemins relatifs à une organisation (`layouts.js`) ; `orgs_isolation.test.js`
   est la matrice d'accès croisés avec sa contre-épreuve. **Toute nouvelle collection s'y ajoute.**
 - Limite Firestore (10 accès par opération, 20 par transaction) : `orgs_limits.test.js` garantit une
   marge pour la confirmation de 6 cartes. Le relancer avant d'ajouter un `get`/`exists`.
@@ -344,11 +342,11 @@ dans `deja_imprimee`).
 
 ## 🧭 Panneau admin (`AdminScreen`, `lib/screens/admin_screen.dart`)
 
-Onglets (5) : **Tableau de bord** (StreamBuilder Firestore sur `users`, les lots confirmés et
+Onglets (6) : **Tableau de bord** (StreamBuilder Firestore sur `members`, les lots confirmés et
 `duplication_events` pour les KPIs/top classeurs, et sur `activity_feed` pour l'activité récente),
-**Utilisateurs** (StreamBuilder Firestore sur `users`, blocage/déblocage, choix du rôle parmi
+**Utilisateurs** (StreamBuilder Firestore sur `members`, blocage/déblocage, choix du rôle parmi
 `admin`/`imprimerie`/`user`, suppression logique via `status: 'deleted'`, remise a zero des
-compteurs `users/{uid}.stats`), **Historique** (impressions par matricule ou par opérateur, lues
+compteurs `stats`), **Invitations** (créer, partager, annuler), **Historique** (impressions par matricule ou par opérateur, lues
 sur le serveur), **Rapports** (rapports d'audit et finaux, lecture, partage), **Journal**
 (historique local par appareil, via `DatabaseService.logs`, non synchronisé Firestore).
 L'ouverture du panneau lance la purge de rétention.
@@ -359,12 +357,10 @@ L'ouverture du panneau lance la purge de rétention.
 flutter pub get
 flutter run                      # émulateur local (voir README.md)
 node outils/comptes_fictifs.mjs  # comptes fictifs dans l'émulateur
-flutter build apk --release --dart-define=CARD_ENV=production
 flutter test
 flutter analyze --no-fatal-infos
 
-# Publication des règles et index (formule gratuite, aucune carte requise)
-firebase deploy -P production --only firestore:rules,firestore:indexes
+# Production fermée jusqu'à la migration (lot 1G) : pas de publication depuis cette version
 
 # Règles Firestore sur l'émulateur (Java requis), comptes fictifs
 npm --prefix firestore_tests install
@@ -373,6 +369,8 @@ firebase emulators:exec --only firestore --project demo-card-manager "npm --pref
 
 ## 📝 Règles pour les agents IA
 
+- Avec l'émulateur, ouvrir le web par `http://localhost`, jamais `127.0.0.1` : après un rechargement,
+  les connexions partiraient vers Google. L'app refuse de démarrer dans ce cas.
 - Ne jamais utiliser `CARD_ENV=production` ni `-P production` pour un essai : émulateur et données
   fictives seulement. Ne pas réintroduire `google-services.json`.
 - Version de Flutter fixée dans `.fvmrc`, lue par la CI (`.github/workflows/verifications.yml`) ;
@@ -385,7 +383,7 @@ firebase emulators:exec --only firestore --project demo-card-manager "npm --pref
 - Toute écriture Firestore sensible doit être validée par `firestore.rules` **et** couverte par un
   test dans `firestore_tests/` ; garder `batch_state.dart` aligné sur les transitions des règles.
 - Ne pas réintroduire de stockage local des mots de passe ni de session maison : les comptes passent
-  par Firebase Auth, et les rôles/statuts par Firestore `users/{uid}`.
+  par Firebase Auth, et les rôles/statuts par Firestore `orgs/{orgId}/members/{uid}`.
 - Toute nouvelle métrique doit passer par le champ structuré `count` de `ActivityLog`, jamais
   uniquement par du texte libre dans `details`.
 - Avant de modifier le flux d'authentification ou le panneau admin, relire ce fichier ; après une

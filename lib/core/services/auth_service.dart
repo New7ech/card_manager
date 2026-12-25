@@ -6,20 +6,12 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 
+import 'account_identity.dart';
 import 'app_environment.dart';
 import 'database_service.dart';
+import 'last_organisation.dart';
+import 'org_paths.dart';
 import 'role_policy.dart';
-
-String _usernameToEmail(String username) =>
-    '${username.trim().toLowerCase()}@cardmanager.internal';
-
-final RegExp _usernameRegExp = RegExp(r'^[a-zA-Z0-9._-]+$');
-
-bool _isUsernameValid(String username) =>
-    _usernameRegExp.hasMatch(username.trim());
-
-String _usernameValidationError() =>
-    "Le nom d'utilisateur ne peut contenir que des lettres, chiffres, '.', '_' ou '-'.";
 
 class AuthResult {
   final bool success;
@@ -39,6 +31,13 @@ class _ProfileException implements Exception {
   final String message;
 
   const _ProfileException(this.message);
+}
+
+/// Session impossible à ouvrir : message affiché par SessionGate.
+class SessionException implements Exception {
+  final String message;
+
+  const SessionException(this.message);
 }
 
 class AuthService {
@@ -66,6 +65,7 @@ class AuthService {
 
   void _setCurrentUser(User? user) {
     _currentUser = user;
+    OrgPaths.use(user?.orgId);
     _profileController.add(user);
   }
 
@@ -73,27 +73,25 @@ class AuthService {
   @visibleForTesting
   void setCurrentUserForTest(User? user) => _setCurrentUser(user);
 
-  /// Met à jour le profil courant à partir du document Firestore `users/{uid}`
+  /// Met à jour le profil courant à partir de la fiche `members/{uid}`
   /// reçu en temps réel. Retourne l'ancien rôle si le rôle a changé.
   ({bool roleChanged, String previousRole}) applyProfileSnapshot(
     String uid,
     Map<String, dynamic> data,
   ) {
     final previous = _currentUser;
-    final updated = _userFromFirestore(
-      uid,
-      data,
-      displayName: _auth.currentUser?.displayName,
-      email: _auth.currentUser?.email,
-    );
-    final roleChanged = previous != null && previous.role != updated.role;
-    if (previous == null ||
-        roleChanged ||
+    // Fiche reçue après la déconnexion : ne rouvre pas la session.
+    if (previous == null || previous.id != uid) {
+      return (roleChanged: false, previousRole: '');
+    }
+    final updated = _userFromFirestore(uid, previous.orgId, data);
+    final roleChanged = previous.role != updated.role;
+    if (roleChanged ||
         previous.status != updated.status ||
         previous.username != updated.username) {
       _setCurrentUser(updated);
     }
-    return (roleChanged: roleChanged, previousRole: previous?.role ?? '');
+    return (roleChanged: roleChanged, previousRole: previous.role);
   }
 
   /// Contrôle de rôle à appeler en tête de chaque méthode métier.
@@ -158,7 +156,7 @@ class AuthService {
           'role': newRole,
           'updatedAt': FieldValue.serverTimestamp(),
         });
-        tx.set(_firestore.collection('activity_feed').doc(), {
+        tx.set(OrgPaths.current.activityFeed.doc(), {
           'userId': actor.id,
           'username': actorData['username'] ?? actor.username,
           'action': 'Modif Role',
@@ -187,7 +185,7 @@ class AuthService {
   }
 
   CollectionReference<Map<String, dynamic>> get _usersCollection =>
-      _firestore.collection('users');
+      OrgPaths.current.members;
 
   Future<void> syncActivityToFirestore(
     String action,
@@ -222,7 +220,7 @@ class AuthService {
     }
 
     try {
-      await _firestore.collection('activity_feed').add({
+      await OrgPaths.current.activityFeed.add({
         'userId': firebaseUser.uid,
         'username': username,
         'action': action,
@@ -246,7 +244,7 @@ class AuthService {
           firebaseUser.email?.split('@').first ??
           'Admin';
 
-      await _firestore.collection('activity_feed').add({
+      await OrgPaths.current.activityFeed.add({
         'userId': firebaseUser.uid,
         'username': username,
         'action': action,
@@ -259,59 +257,39 @@ class AuthService {
     }
   }
 
-  Future<AuthResult> login(String username, String password) async {
-    final trimmedUsername = username.trim();
-    if (trimmedUsername.isEmpty) {
+  // ── Connexion ───────────────────────────────────────────────────────────
+
+  /// Entrée à écrire dans le journal local à l'ouverture de la session.
+  ({String action, String details})? _pendingLog;
+
+  /// [identifier] : email, ou nom d'utilisateur dans l'organisation [orgId].
+  /// La session elle-même est ouverte par SessionGate ([openSession]).
+  Future<AuthResult> login({
+    required String identifier,
+    required String orgId,
+    required String password,
+  }) async {
+    final email = loginEmail(identifier: identifier, orgId: orgId);
+    if (email == null) {
       return AuthResult(
         success: false,
-        message: "Le nom d'utilisateur ne peut pas etre vide.",
+        message: identifier.contains('@')
+            ? 'Adresse email invalide.'
+            : "Nom d'utilisateur ou organisation invalide.",
       );
     }
-
-    if (!_isUsernameValid(trimmedUsername)) {
-      return AuthResult(success: false, message: _usernameValidationError());
-    }
-
+    _pendingLog = (
+      action: 'Connexion',
+      details: 'Utilisateur connecte avec succes.',
+    );
     try {
-      final credential = await _auth.signInWithEmailAndPassword(
-        email: _usernameToEmail(username),
-        password: password,
-      );
-      final firebaseUser = credential.user;
-
-      if (firebaseUser == null) {
-        return AuthResult(
-          success: false,
-          message: 'Connexion impossible. Veuillez reessayer.',
-        );
-      }
-
-      final profileResult = await _loadOrCreateUserProfile(
-        firebaseUser,
-        username: trimmedUsername,
-        provider: 'password',
-      );
-      final user = profileResult.user;
-
-      _setCurrentUser(user);
-      await DatabaseService.instance.logActivity(
-        user.username,
-        'Connexion',
-        'Utilisateur connecte avec succes.',
-      );
-
-      return AuthResult(
-        success: true,
-        message: 'Connexion reussie.',
-        user: user,
-      );
+      await _auth.signInWithEmailAndPassword(email: email, password: password);
+      return AuthResult(success: true, message: 'Connexion reussie.');
     } on firebase_auth.FirebaseAuthException catch (e) {
+      _pendingLog = null;
       return AuthResult(success: false, message: _loginErrorMessage(e));
-    } on _ProfileException catch (e) {
-      await _auth.signOut().catchError((_) {});
-      _setCurrentUser(null);
-      return AuthResult(success: false, message: e.message);
     } catch (_) {
+      _pendingLog = null;
       return AuthResult(
         success: false,
         message: 'Connexion impossible. Veuillez reessayer.',
@@ -319,86 +297,354 @@ class AuthService {
     }
   }
 
-  Future<AuthResult> register(String username, String password) async {
-    final trimmedUsername = username.trim();
-    if (trimmedUsername.isEmpty) {
+  // ── Arrivée dans une organisation ───────────────────────────────────────
+
+  /// Crée un compte et rejoint l'organisation de l'invitation. Sans [email],
+  /// le compte n'a pas de « mot de passe oublié ».
+  Future<AuthResult> joinWithNewAccount({
+    required String invitation,
+    required String username,
+    required String password,
+    String email = '',
+  }) async {
+    final invite = InviteCode.tryParse(invitation);
+    final realEmail = email.trim();
+    final error = invite == null
+        ? "Code d'invitation invalide."
+        : usernameError(username) ??
+              passwordError(password) ??
+              (realEmail.isNotEmpty && !isEmailValid(realEmail)
+                  ? 'Adresse email invalide.'
+                  : null);
+    if (invite == null || error != null) {
+      return AuthResult(success: false, message: error!);
+    }
+
+    final firebase_auth.User account;
+    try {
+      final credential = await _auth.createUserWithEmailAndPassword(
+        email: realEmail.isNotEmpty
+            ? realEmail
+            : technicalEmail(orgId: invite.orgId, username: username),
+        password: password,
+      );
+      account = credential.user!;
+    } on firebase_auth.FirebaseAuthException catch (e) {
       return AuthResult(
         success: false,
-        message: "Le nom d'utilisateur ne peut pas etre vide.",
+        message: _registerErrorMessage(e, withEmail: realEmail.isNotEmpty),
+      );
+    } catch (_) {
+      return AuthResult(
+        success: false,
+        message: 'Creation du compte impossible. Veuillez reessayer.',
       );
     }
 
-    if (!_isUsernameValid(trimmedUsername)) {
-      return AuthResult(success: false, message: _usernameValidationError());
+    final result = await _join(account, invite, username);
+    if (!result.success) {
+      // Refus certain : rien n'a été écrit. Le compte est retiré pour que
+      // l'utilisateur puisse recommencer avec le même nom.
+      await account.delete().catchError((_) {});
+      await _auth.signOut().catchError((_) {});
+    } else if (realEmail.isNotEmpty) {
+      await account.sendEmailVerification().catchError((_) {});
     }
+    return result;
+  }
 
-    final passwordRegex = RegExp(r'^(?=.*[A-Z])(?=.*\d).{8,}$');
-    if (!passwordRegex.hasMatch(password)) {
+  /// Rejoint une organisation avec le compte déjà connecté (Google, ou
+  /// inscription interrompue).
+  Future<AuthResult> joinWithCurrentAccount({
+    required String invitation,
+    required String username,
+  }) async {
+    final account = _auth.currentUser;
+    final invite = InviteCode.tryParse(invitation);
+    if (account == null) {
+      return AuthResult(success: false, message: 'Aucune session active.');
+    }
+    if (invite == null) {
+      return AuthResult(success: false, message: "Code d'invitation invalide.");
+    }
+    final error = usernameError(username);
+    if (error != null) return AuthResult(success: false, message: error);
+    final expected = orgIdOfTechnicalEmail(account.email);
+    if (expected != null &&
+        account.email !=
+            technicalEmail(orgId: invite.orgId, username: username)) {
       return AuthResult(
         success: false,
         message:
-            'Le mot de passe doit faire au moins 8 caracteres et contenir au moins 1 majuscule et 1 chiffre.',
+            "Ce compte a ete cree pour l'organisation « $expected » avec le "
+            'nom « ${account.email!.split('@').first} ». Reprenez les memes, '
+            'ou deconnectez-vous pour creer un autre compte.',
       );
     }
+    return _join(account, invite, username);
+  }
 
-    firebase_auth.User? firebaseUser;
+  /// Fiche de membre, nom réservé, invitation utilisée et `users/{uid}` dans
+  /// UNE transaction, vérifiée par les règles. `success` vaut aussi pour une
+  /// réponse perdue : SessionGate relit alors l'état réel.
+  Future<AuthResult> _join(
+    firebase_auth.User account,
+    InviteCode invite,
+    String rawUsername,
+  ) async {
+    final username = normalizeUsername(rawUsername);
+    final org = OrgPaths(invite.orgId);
+    final inviteRef = org.invitations.doc(invite.code);
+    _pendingLog = (
+      action: 'Inscription',
+      details: "Arrivee dans l'organisation avec une invitation.",
+    );
+    // Motif gardé hors de la transaction : sur le web, Firestore ne rend pas
+    // l'exception d'origine.
+    String? refusal;
+    Never refuse(String message) {
+      refusal = message;
+      throw _ProfileException(message);
+    }
+
     try {
-      final credential = await _auth.createUserWithEmailAndPassword(
-        email: _usernameToEmail(trimmedUsername),
-        password: password,
-      );
-      firebaseUser = credential.user;
-
-      if (firebaseUser == null) {
+      await _firestore.runTransaction((tx) async {
+        refusal = null;
+        final data = (await tx.get(inviteRef)).data();
+        if (data == null) {
+          refuse("Code d'invitation inconnu.");
+        }
+        if (data['usedByUid'] != null) {
+          refuse('Cette invitation a deja ete utilisee.');
+        }
+        final expiresAt = data['expiresAt'];
+        if (expiresAt is! Timestamp ||
+            expiresAt.toDate().isBefore(DateTime.now())) {
+          refuse('Cette invitation a expire. Demandez-en une nouvelle.');
+        }
+        final now = FieldValue.serverTimestamp();
+        tx.set(org.members.doc(account.uid), {
+          'uid': account.uid,
+          'username': username,
+          'email': ?_realEmail(account),
+          'role': data['role'],
+          'status': 'active',
+          'provider': _providerFromFirebaseUser(account),
+          'inviteCode': invite.code,
+          'createdAt': now,
+          'lastLoginAt': now,
+          'updatedAt': now,
+        });
+        tx.set(org.usernames.doc(username), {'uid': account.uid});
+        tx.update(inviteRef, {'usedByUid': account.uid, 'usedAt': now});
+        tx.set(RootPaths.account(account.uid), {
+          'orgId': invite.orgId,
+          'createdAt': now,
+          'lastLoginAt': now,
+        });
+      }, timeout: const Duration(seconds: 20));
+      return AuthResult(success: true, message: 'Bienvenue !');
+    } catch (e) {
+      final reason = refusal;
+      if (reason != null) {
+        _pendingLog = null;
+        return AuthResult(success: false, message: reason);
+      }
+      if (e is FirebaseException && e.code == 'permission-denied') {
+        _pendingLog = null;
         return AuthResult(
           success: false,
-          message: 'Creation du compte impossible. Veuillez reessayer.',
+          message:
+              "Ce nom d'utilisateur est deja pris dans cette organisation, ou "
+              "l'invitation vient d'etre utilisee.",
         );
       }
+      return _uncertainJoin;
+    }
+  }
 
-      await firebaseUser.updateDisplayName(trimmedUsername);
-      await _usersCollection.doc(firebaseUser.uid).set({
-        'uid': firebaseUser.uid,
-        'username': trimmedUsername,
-        if (firebaseUser.email != null) 'email': firebaseUser.email,
-        'status': 'active',
-        'provider': 'password',
-        'createdAt': FieldValue.serverTimestamp(),
+  static final _uncertainJoin = AuthResult(
+    success: true,
+    message: 'Reponse du serveur perdue : verification en cours.',
+  );
+
+  // ── Session ─────────────────────────────────────────────────────────────
+
+  /// Ouvre la session dans [orgId], l'organisation lue dans `users/{uid}`.
+  /// Hors ligne, la fiche vient du cache Firestore : un opérateur peut
+  /// préparer un brouillon sans connexion.
+  Future<User> openSession(String orgId) async {
+    final account = _auth.currentUser;
+    if (account == null) throw const SessionException('Session fermee.');
+    final Map<String, dynamic>? data;
+    try {
+      data = (await OrgPaths(orgId).members.doc(account.uid).get()).data();
+    } on FirebaseException catch (e) {
+      throw SessionException(_profileReadErrorMessage(e));
+    }
+    if (data == null) {
+      throw const SessionException('Fiche de membre introuvable.');
+    }
+    final user = _userFromFirestore(account.uid, orgId, data);
+    await DatabaseService.instance.openFor(orgId);
+    // Déconnexion ou autre compte pendant les lectures.
+    if (_auth.currentUser?.uid != account.uid) {
+      throw const SessionException('Session fermee.');
+    }
+    _setCurrentUser(user);
+    unawaited(LastOrganisation.save(orgId));
+    if (user.status == 'active') unawaited(_refreshMember(orgId, account));
+
+    final log = _pendingLog;
+    _pendingLog = null;
+    if (log != null) {
+      await DatabaseService.instance.logActivity(
+        user.username,
+        log.action,
+        log.details,
+      );
+    }
+    return user;
+  }
+
+  Future<void> _refreshMember(String orgId, firebase_auth.User account) async {
+    try {
+      await OrgPaths(orgId).members.doc(account.uid).update({
+        'email': ?_realEmail(account),
+        'provider': _providerFromFirebaseUser(account),
         'lastLoginAt': FieldValue.serverTimestamp(),
         'updatedAt': FieldValue.serverTimestamp(),
       });
-
-      final now = DateTime.now();
-      final user = User(
-        id: firebaseUser.uid,
-        username: trimmedUsername,
-        role: '',
-        status: 'active',
-        createdAt: now,
-      );
-
-      _setCurrentUser(user);
-      await DatabaseService.instance.logActivity(
-        user.username,
-        'Inscription',
-        'Nouveau compte cree et active.',
-      );
-
-      return AuthResult(
-        success: true,
-        message: 'Compte cree avec succes.',
-        user: user,
-      );
-    } on firebase_auth.FirebaseAuthException catch (e) {
-      return AuthResult(success: false, message: _registerErrorMessage(e));
-    } catch (e) {
-      if (firebaseUser != null) {
-        await firebaseUser.delete().catchError((_) {});
-        await _auth.signOut().catchError((_) {});
-      }
-      return AuthResult(success: false, message: _profileWriteErrorMessage(e));
+    } catch (_) {
+      // Ne doit jamais bloquer une session valide.
     }
   }
+
+  Future<void> logout() async {
+    final user = _currentUser;
+    if (user != null) {
+      await DatabaseService.instance.logActivity(
+        user.username,
+        'Deconnexion',
+        'Utilisateur deconnecte.',
+      );
+    }
+    _pendingLog = null;
+    _setCurrentUser(null);
+    await _auth.signOut();
+    if (!kIsWeb && AppEnvironment.current.googleSignInAvailable) {
+      await _googleSignIn.signOut();
+    }
+  }
+
+  // ── Mon compte ──────────────────────────────────────────────────────────
+
+  /// Email réel du compte, ou `null` (compte par nom d'utilisateur seul).
+  String? get accountEmail {
+    final account = _auth.currentUser;
+    return account == null ? null : _realEmail(account);
+  }
+
+  bool get accountEmailVerified => _auth.currentUser?.emailVerified ?? false;
+
+  /// Faux pour un compte Google : son mot de passe est géré par Google.
+  bool get hasPassword =>
+      _auth.currentUser?.providerData.any((p) => p.providerId == 'password') ??
+      false;
+
+  /// « Mot de passe oublié » : message identique que le compte existe ou non.
+  Future<AuthResult> sendPasswordReset(String email) async {
+    if (!isEmailValid(email)) {
+      return AuthResult(success: false, message: 'Adresse email invalide.');
+    }
+    try {
+      await _auth.setLanguageCode('fr');
+      await _auth.sendPasswordResetEmail(email: email.trim());
+    } on firebase_auth.FirebaseAuthException catch (e) {
+      if (e.code == 'network-request-failed' || e.code == 'too-many-requests') {
+        return AuthResult(success: false, message: _loginErrorMessage(e));
+      }
+    } catch (_) {
+      return AuthResult(success: false, message: 'Envoi impossible.');
+    }
+    return AuthResult(
+      success: true,
+      message:
+          'Si un compte utilise cette adresse, un message vient de lui etre '
+          'envoye.',
+    );
+  }
+
+  Future<firebase_auth.User> _reauthenticate(String password) async {
+    final account = _auth.currentUser!;
+    await account.reauthenticateWithCredential(
+      firebase_auth.EmailAuthProvider.credential(
+        email: account.email!,
+        password: password,
+      ),
+    );
+    return account;
+  }
+
+  Future<AuthResult> changePassword(
+    String oldPassword,
+    String newPassword,
+  ) async {
+    if (_auth.currentUser == null || !hasPassword) {
+      return AuthResult(success: false, message: 'Aucune session active.');
+    }
+    final error = passwordError(newPassword);
+    if (error != null) return AuthResult(success: false, message: error);
+    try {
+      final account = await _reauthenticate(oldPassword);
+      await account.updatePassword(newPassword);
+    } on firebase_auth.FirebaseAuthException catch (e) {
+      return AuthResult(success: false, message: _reauthErrorMessage(e));
+    } catch (_) {
+      return AuthResult(success: false, message: 'Modification impossible.');
+    }
+    await DatabaseService.instance.logActivity(
+      _currentUser?.username ?? 'Utilisateur',
+      'Changement MDP',
+      'Mot de passe modifie avec succes.',
+    );
+    return AuthResult(success: true, message: 'Mot de passe modifie.');
+  }
+
+  /// Ajoute ou remplace l'email. Il ne change qu'après un clic sur le lien
+  /// reçu à la nouvelle adresse : une faute de frappe ne bloque personne.
+  Future<AuthResult> changeEmail(String password, String email) async {
+    if (_auth.currentUser == null || !hasPassword) {
+      return AuthResult(success: false, message: 'Aucune session active.');
+    }
+    if (!isEmailValid(email)) {
+      return AuthResult(success: false, message: 'Adresse email invalide.');
+    }
+    try {
+      final account = await _reauthenticate(password);
+      await _auth.setLanguageCode('fr');
+      await account.verifyBeforeUpdateEmail(email.trim());
+      return AuthResult(
+        success: true,
+        message:
+            'Ouvrez le lien envoye a cette adresse. Vous vous connecterez '
+            'ensuite avec elle.',
+      );
+    } on firebase_auth.FirebaseAuthException catch (e) {
+      return AuthResult(success: false, message: _reauthErrorMessage(e));
+    } catch (_) {
+      return AuthResult(success: false, message: 'Modification impossible.');
+    }
+  }
+
+  String _reauthErrorMessage(firebase_auth.FirebaseAuthException e) =>
+      switch (e.code) {
+        'wrong-password' ||
+        'invalid-credential' => 'Mot de passe actuel incorrect.',
+        'email-already-in-use' => 'Cette adresse est deja utilisee.',
+        'network-request-failed' => 'Connexion internet requise.',
+        _ => 'Modification impossible. Veuillez reessayer.',
+      };
 
   Future<AuthResult> signInWithGoogle() async {
     if (!AppEnvironment.current.googleSignInAvailable) {
@@ -432,44 +678,19 @@ class AuthService {
         );
         userCredential = await _auth.signInWithCredential(credential);
       }
-      final firebaseUser = userCredential.user;
-
-      if (firebaseUser == null) {
+      if (userCredential.user == null) {
         return AuthResult(
           success: false,
           message: 'Connexion Google impossible. Veuillez reessayer.',
         );
       }
-
-      final profileResult = await _loadOrCreateUserProfile(
-        firebaseUser,
-        username: _googleUsername(firebaseUser, googleUser),
-        provider: 'google.com',
+      _pendingLog = (
+        action: 'Connexion',
+        details: 'Utilisateur connecte avec Google.',
       );
-      final user = profileResult.user;
-
-      _setCurrentUser(user);
-      await DatabaseService.instance.logActivity(
-        user.username,
-        profileResult.created ? 'Inscription' : 'Connexion',
-        profileResult.created
-            ? 'Nouveau compte Google cree et active.'
-            : 'Utilisateur connecte avec Google.',
-      );
-      // Nouveau compte sans rôle : visible des admins (onglet Utilisateurs).
-
-      return AuthResult(
-        success: true,
-        message: 'Connexion Google reussie.',
-        user: user,
-      );
+      return AuthResult(success: true, message: 'Connexion Google reussie.');
     } on firebase_auth.FirebaseAuthException catch (e) {
       return AuthResult(success: false, message: _googleErrorMessage(e));
-    } on _ProfileException catch (e) {
-      await _auth.signOut().catchError((_) {});
-      if (!kIsWeb) await _googleSignIn.signOut().catchError((_) => null);
-      _setCurrentUser(null);
-      return AuthResult(success: false, message: e.message);
     } on PlatformException catch (e) {
       return AuthResult(
         success: false,
@@ -483,220 +704,22 @@ class AuthService {
     }
   }
 
-  Future<AuthResult> changePassword(
-    String username,
-    String oldPassword,
-    String newPassword,
-  ) async {
-    final firebaseUser = _auth.currentUser;
-    if (firebaseUser == null) {
-      return AuthResult(success: false, message: 'Aucune session active.');
-    }
-
-    final passwordRegex = RegExp(r'^(?=.*[A-Z])(?=.*\d).{8,}$');
-    if (!passwordRegex.hasMatch(newPassword)) {
-      return AuthResult(
-        success: false,
-        message:
-            'Le nouveau mot de passe doit faire au moins 8 caracteres et contenir au moins 1 majuscule et 1 chiffre.',
-      );
-    }
-
-    try {
-      final credential = firebase_auth.EmailAuthProvider.credential(
-        email: _usernameToEmail(username),
-        password: oldPassword,
-      );
-      await firebaseUser.reauthenticateWithCredential(credential);
-      await firebaseUser.updatePassword(newPassword);
-
-      await DatabaseService.instance.logActivity(
-        username,
-        'Changement MDP',
-        'Mot de passe modifie avec succes.',
-      );
-
-      return AuthResult(
-        success: true,
-        message: 'Mot de passe modifie avec succes.',
-        user: _currentUser,
-      );
-    } on firebase_auth.FirebaseAuthException catch (e) {
-      if (e.code == 'wrong-password' || e.code == 'invalid-credential') {
-        return AuthResult(
-          success: false,
-          message: 'Ancien mot de passe incorrect.',
-        );
-      }
-      return AuthResult(
-        success: false,
-        message: 'Modification du mot de passe impossible.',
-      );
-    } catch (_) {
-      return AuthResult(
-        success: false,
-        message: 'Modification du mot de passe impossible.',
-      );
-    }
-  }
-
-  Future<void> logout() async {
-    final user = _currentUser;
-    if (user != null) {
-      await DatabaseService.instance.logActivity(
-        user.username,
-        'Deconnexion',
-        'Utilisateur deconnecte.',
-      );
-    }
-    _setCurrentUser(null);
-    await _auth.signOut();
-    if (!kIsWeb) await _googleSignIn.signOut();
-  }
-
-  Future<User?> checkSession() async {
-    final firebaseUser =
-        _auth.currentUser ?? await _auth.authStateChanges().first;
-
-    if (firebaseUser == null) {
-      _setCurrentUser(null);
-      return null;
-    }
-
-    final profileResult = await _loadOrCreateUserProfile(firebaseUser);
-    final user = profileResult.user;
-
-    _setCurrentUser(user);
-    return user;
-  }
-
-  Future<_ProfileLoadResult> _loadOrCreateUserProfile(
-    firebase_auth.User firebaseUser, {
-    String? username,
-    String? provider,
-  }) async {
-    final doc = _usersCollection.doc(firebaseUser.uid);
-    try {
-      final snapshot = await doc.get();
-
-      if (snapshot.exists) {
-        await _refreshExistingUserProfile(
-          doc,
-          firebaseUser,
-          provider: provider,
-        );
-        return _ProfileLoadResult(
-          user: _userFromFirestore(
-            firebaseUser.uid,
-            snapshot.data() ?? {},
-            displayName: firebaseUser.displayName,
-            email: firebaseUser.email,
-          ),
-          created: false,
-        );
-      }
-
-      final profileUsername = _profileUsername(
-        firebaseUser,
-        fallbackUsername: username,
-      );
-      final profileData = <String, dynamic>{
-        'uid': firebaseUser.uid,
-        'username': profileUsername,
-        if (firebaseUser.email != null) 'email': firebaseUser.email,
-        'status': 'active',
-        'provider': provider ?? _providerFromFirebaseUser(firebaseUser),
-        'createdAt': FieldValue.serverTimestamp(),
-        'lastLoginAt': FieldValue.serverTimestamp(),
-        'updatedAt': FieldValue.serverTimestamp(),
-      };
-      await doc.set(profileData);
-
-      return _ProfileLoadResult(
-        user: User(
-          id: firebaseUser.uid,
-          username: profileUsername,
-          role: '',
-          status: 'active',
-          createdAt: DateTime.now(),
-        ),
-        created: true,
-      );
-    } on FirebaseException catch (e) {
-      throw _ProfileException(_profileReadWriteErrorMessage(e));
-    }
-  }
-
-  Future<void> _refreshExistingUserProfile(
-    DocumentReference<Map<String, dynamic>> doc,
-    firebase_auth.User firebaseUser, {
-    String? provider,
-  }) async {
-    try {
-      await doc.set({
-        if (firebaseUser.email != null) 'email': firebaseUser.email,
-        'provider': provider ?? _providerFromFirebaseUser(firebaseUser),
-        'lastLoginAt': FieldValue.serverTimestamp(),
-        'updatedAt': FieldValue.serverTimestamp(),
-      }, SetOptions(merge: true));
-    } catch (_) {
-      // La mise a jour du profil ne doit pas bloquer une session Firebase valide.
-    }
-  }
-
   String _providerFromFirebaseUser(firebase_auth.User firebaseUser) {
     if (firebaseUser.providerData.isEmpty) return 'password';
     return firebaseUser.providerData.first.providerId;
   }
 
-  String _googleUsername(
-    firebase_auth.User firebaseUser,
-    GoogleSignInAccount? googleUser,
-  ) {
-    final displayName = firebaseUser.displayName ?? googleUser?.displayName;
-    if (displayName != null && displayName.trim().isNotEmpty) {
-      return displayName.trim();
-    }
+  static String? _realEmail(firebase_auth.User account) =>
+      isTechnicalEmail(account.email) ? null : account.email;
 
-    final email = firebaseUser.email ?? googleUser?.email ?? '';
-    return email.split('@').first;
-  }
-
-  String _profileUsername(
-    firebase_auth.User firebaseUser, {
-    String? fallbackUsername,
-  }) {
-    final candidates = [
-      fallbackUsername,
-      firebaseUser.displayName,
-      firebaseUser.email?.split('@').first,
-    ];
-
-    for (final candidate in candidates) {
-      final value = candidate?.trim();
-      if (value != null && value.isNotEmpty) return value;
-    }
-
-    return 'Utilisateur';
-  }
-
-  User _userFromFirestore(
-    String uid,
-    Map<String, dynamic> data, {
-    String? displayName,
-    String? email,
-  }) {
-    final username =
-        (data['username'] as String?) ??
-        displayName ??
-        (email == null ? 'Utilisateur' : email.split('@').first);
-
+  User _userFromFirestore(String uid, String orgId, Map<String, dynamic> data) {
     return User(
       id: uid,
-      username: username,
+      username: (data['username'] as String?) ?? 'Utilisateur',
       role: (data['role'] as String?) ?? '',
       status: (data['status'] as String?) ?? '',
       createdAt: _readCreatedAt(data['createdAt']),
+      orgId: orgId,
     );
   }
 
@@ -729,10 +752,16 @@ class AuthService {
     }
   }
 
-  String _registerErrorMessage(firebase_auth.FirebaseAuthException e) {
+  String _registerErrorMessage(
+    firebase_auth.FirebaseAuthException e, {
+    required bool withEmail,
+  }) {
     switch (e.code) {
       case 'email-already-in-use':
-        return "Nom d'utilisateur deja pris.";
+        return withEmail
+            ? 'Un compte existe deja avec cette adresse : connectez-vous, puis '
+                  'saisissez votre code.'
+            : "Nom d'utilisateur deja pris dans cette organisation.";
       case 'invalid-email':
         return "Nom d'utilisateur invalide.";
       case 'weak-password':
@@ -758,26 +787,11 @@ class AuthService {
     }
   }
 
-  String _profileWriteErrorMessage(Object error) {
-    if (error is FirebaseException) {
-      return _profileReadWriteErrorMessage(error);
-    }
-
-    return 'Creation du compte impossible. Veuillez reessayer.';
-  }
-
-  String _profileReadWriteErrorMessage(FirebaseException e) {
-    switch (e.code) {
-      case 'permission-denied':
-        return "Acces Firestore refuse. Publiez les regles Firestore du projet et verifiez que le document users/{uid} est lisible par son proprietaire.";
-      case 'unavailable':
-        return 'Firestore est indisponible. Verifiez la connexion internet et reessayez.';
-      case 'not-found':
-        return 'La base Firestore du projet Firebase est introuvable ou non initialisee.';
-      default:
-        return 'Profil Firebase impossible a charger. Verifiez la configuration Firestore.';
-    }
-  }
+  String _profileReadErrorMessage(FirebaseException e) => switch (e.code) {
+    'permission-denied' => 'Acces refuse a votre organisation.',
+    'unavailable' => 'Connexion internet requise.',
+    _ => 'Votre compte est impossible a charger. Reessayez.',
+  };
 
   String _googlePlatformErrorMessage(PlatformException e) {
     final rawMessage = '${e.code} ${e.message ?? ''} ${e.details ?? ''}';
@@ -790,11 +804,4 @@ class AuthService {
 
     return 'Connexion Google impossible. Verifiez la configuration Google Sign-In.';
   }
-}
-
-class _ProfileLoadResult {
-  final User user;
-  final bool created;
-
-  const _ProfileLoadResult({required this.user, required this.created});
 }

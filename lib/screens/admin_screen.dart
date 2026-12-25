@@ -3,8 +3,10 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import '../core/services/database_service.dart';
 import '../core/services/retention_service.dart';
 import '../core/services/auth_service.dart';
+import '../core/services/org_paths.dart';
 import '../core/services/role_policy.dart';
 import 'admin_history_tab.dart';
+import 'admin_invitations_tab.dart';
 import 'admin_reports_tab.dart';
 
 class _DashboardUserStats {
@@ -51,6 +53,8 @@ class AdminScreen extends StatefulWidget {
 }
 
 class _AdminScreenState extends State<AdminScreen> {
+  final OrgPaths _org = OrgPaths.current;
+
   @override
   void initState() {
     super.initState();
@@ -71,8 +75,7 @@ class _AdminScreenState extends State<AdminScreen> {
 
   // --- ACTIONS UTILISATEUR ---
 
-  CollectionReference<Map<String, dynamic>> get _usersCollection =>
-      FirebaseFirestore.instance.collection('users');
+  JsonCollection get _usersCollection => _org.members;
 
   // Contrôle de rôle en tête de chaque action d'administration (en plus des
   // règles Firestore qui refusent ces écritures à un non-admin).
@@ -303,7 +306,7 @@ class _AdminScreenState extends State<AdminScreen> {
     final primary = Theme.of(context).colorScheme.primary;
 
     return DefaultTabController(
-      length: 5,
+      length: 6,
       child: Scaffold(
         appBar: AppBar(
           title: const Text('Panneau d\'Administration'),
@@ -317,6 +320,7 @@ class _AdminScreenState extends State<AdminScreen> {
             tabs: [
               Tab(icon: Icon(Icons.dashboard_rounded), text: 'Tableau de bord'),
               Tab(icon: Icon(Icons.people), text: 'Utilisateurs'),
+              Tab(icon: Icon(Icons.person_add_alt), text: 'Invitations'),
               Tab(icon: Icon(Icons.manage_search), text: 'Historique'),
               Tab(icon: Icon(Icons.outgoing_mail), text: 'Rapports'),
               Tab(icon: Icon(Icons.history), text: 'Journal'),
@@ -329,6 +333,7 @@ class _AdminScreenState extends State<AdminScreen> {
             children: [
               _buildDashboardTab(),
               _buildUsersTab(),
+              const AdminInvitationsTab(),
               const AdminHistoryTab(),
               const AdminReportsTab(),
               _buildLogsTab(),
@@ -364,15 +369,12 @@ class _AdminScreenState extends State<AdminScreen> {
         // modifiables par les appareils.
         final users = snapshot.data!.docs;
         return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-          stream: FirebaseFirestore.instance
-              .collection('batches')
+          stream: _org.batches
               .where('status', isEqualTo: 'impression_confirmee')
               .snapshots(),
           builder: (context, batchSnapshot) =>
               StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-                stream: FirebaseFirestore.instance
-                    .collection('duplication_events')
-                    .snapshots(),
+                stream: _org.duplicationEvents.snapshots(),
                 builder: (context, dupSnapshot) => _buildDashboardBody(
                   _dashboardStats(
                     users,
@@ -589,8 +591,7 @@ class _AdminScreenState extends State<AdminScreen> {
 
   Widget _buildRecentActivitiesSection() {
     return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-      stream: FirebaseFirestore.instance
-          .collection('activity_feed')
+      stream: _org.activityFeed
           .orderBy('timestamp', descending: true)
           .limit(20)
           .snapshots(),
@@ -1056,6 +1057,7 @@ class _AdminScreenState extends State<AdminScreen> {
       role: data['role']?.toString() ?? '',
       status: data['status']?.toString() ?? '',
       createdAt: _readFirestoreDate(data['createdAt']),
+      orgId: _org.orgId,
     );
   }
 

@@ -1,0 +1,268 @@
+// Parcours complet sur l'ÉMULATEUR, avec les vrais services de l'application :
+// organisation, admin, opérateur, lot, confirmation, blocage.
+//   node outils/comptes_fictifs.mjs
+//   flutter run -d chrome -t outils/parcours_organisations.dart
+// Chaque lancement crée une organisation fictive différente.
+import 'package:card_manager/core/services/app_environment.dart';
+import 'package:card_manager/core/services/auth_service.dart';
+import 'package:card_manager/core/services/batch_service.dart';
+import 'package:card_manager/core/services/batch_state.dart';
+import 'package:card_manager/core/services/org_paths.dart';
+import 'package:card_manager/core/services/organisation_service.dart';
+import 'package:card_manager/core/services/print_history_service.dart';
+import 'package:card_manager/core/services/retention_service.dart';
+import 'package:card_manager/core/services/role_policy.dart';
+import 'package:card_manager/core/services/student_batch.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart' show FirebaseAuth;
+import 'package:flutter/material.dart';
+
+const _password = 'Fictif-123456';
+final _lines = ValueNotifier<List<String>>([]);
+final _auth = AuthService.instance;
+
+void _log(String line) {
+  debugPrint('PARCOURS $line');
+  _lines.value = [..._lines.value, line];
+}
+
+Future<void> _step(String name, Future<bool> Function() check) async {
+  bool ok;
+  var detail = '';
+  try {
+    ok = await check();
+  } catch (e) {
+    ok = false;
+    detail = ' ($e)';
+  }
+  _log('${ok ? 'OK' : 'ECHEC'} $name$detail');
+}
+
+Future<void> _login(String identifier, String orgId, String password) async {
+  final result = await _auth.login(
+    identifier: identifier,
+    orgId: orgId,
+    password: password,
+  );
+  if (!result.success) throw StateError(result.message);
+}
+
+Future<bool> _denied(Future<Object?> Function() action) async {
+  try {
+    await action();
+    return false;
+  } on FirebaseException catch (e) {
+    return e.code == 'permission-denied';
+  }
+}
+
+Future<StudentBatchDraft> _draft(List<String> values, {String? reason}) async {
+  final draft = StudentBatchDraft(sourcePaths: values);
+  for (var i = 0; i < values.length; i++) {
+    draft.setIdentifier(i, values[i]);
+  }
+  draft.applyHistory(
+    await PrintHistoryService.instance.fetch(draft.keysToCheck),
+    DateTime.now(),
+  );
+  for (var i = 0; i < values.length; i++) {
+    if (reason != null &&
+        draft.cards[i].historyStatus == HistoryStatus.dejaImprimee) {
+      draft.decide(i, CardDecision.reimprimer, reason: reason);
+    }
+  }
+  return draft;
+}
+
+Future<String> _print(StudentBatchDraft draft) async {
+  final service = BatchService.instance;
+  final id = await service.submit(draft);
+  await service.transition(
+    id,
+    BatchStatus.controle,
+    BatchStatus.pdfPrepare,
+    pdfSha256: 'a' * 64,
+  );
+  await service.transition(
+    id,
+    BatchStatus.pdfPrepare,
+    BatchStatus.envoyeImprimerie,
+  );
+  final result = await service.confirm(id, BatchStatus.envoyeImprimerie);
+  if (!result.ok) throw StateError('conflits ${result.conflicts}');
+  return id;
+}
+
+Future<void> _run() async {
+  final suffix = DateTime.now().millisecondsSinceEpoch;
+  final orgId = 'parcours-$suffix';
+  final adminEmail = 'admin-$suffix@exemple.test';
+  late String adminCode;
+  late String operatorCode;
+  late String operatorUid;
+  late String batchId;
+
+  await _step('super-admin : cree une organisation', () async {
+    await _login('super-admin@exemple.test', '', 'fictif-123456');
+    adminCode = (await OrganisationService.instance.create(
+      orgId: orgId,
+      name: 'Parcours fictif',
+    )).toString();
+    return true;
+  });
+  await _step('super-admin : aucun acces aux lots ni aux membres', () async {
+    final org = OrgPaths(orgId);
+    return await _denied(() => org.batches.get()) &&
+        await _denied(() => org.members.get());
+  });
+  await _auth.logout();
+
+  await _step('code inconnu refuse, compte retire', () async {
+    final r = await _auth.joinWithNewAccount(
+      invitation: '$orgId/ZZZZ-ZZZZ-9999',
+      username: 'chef',
+      password: _password,
+    );
+    return !r.success &&
+        r.message.contains('inconnu') &&
+        FirebaseAuth.instance.currentUser == null;
+  });
+  await _step('admin : arrive avec son code et un email', () async {
+    final r = await _auth.joinWithNewAccount(
+      invitation: adminCode,
+      username: 'Chef',
+      password: _password,
+      email: adminEmail,
+    );
+    if (!r.success) throw StateError(r.message);
+    final user = await _auth.openSession(orgId);
+    return user.role == 'admin' && user.username == 'chef';
+  });
+  await _step('admin : invite un operateur', () async {
+    operatorCode = (await OrganisationService.instance.invite(
+      AppRole.user,
+    )).toString();
+    return true;
+  });
+  await _auth.logout();
+
+  await _step('code deja utilise refuse', () async {
+    final r = await _auth.joinWithNewAccount(
+      invitation: adminCode,
+      username: 'autre',
+      password: _password,
+    );
+    return !r.success && r.message.contains('deja ete utilisee');
+  });
+  await _step('nom deja pris refuse', () async {
+    final r = await _auth.joinWithNewAccount(
+      invitation: operatorCode,
+      username: 'chef',
+      password: _password,
+    );
+    return !r.success && r.message.contains('deja pris');
+  });
+  await _step('operateur : arrive sans email', () async {
+    final r = await _auth.joinWithNewAccount(
+      invitation: operatorCode,
+      username: 'operateur',
+      password: _password,
+    );
+    if (!r.success) throw StateError(r.message);
+    final user = await _auth.openSession(orgId);
+    operatorUid = user.id;
+    return user.role == 'user' && _auth.accountEmail == null;
+  });
+  await _step('operateur : lot de 8 cartes confirme', () async {
+    batchId = await _print(
+      await _draft([for (var i = 1; i <= 8; i++) 'ETU-000$i']),
+    );
+    return true;
+  });
+  await _step('operateur : rapport final publie une seule fois', () async {
+    final first = await BatchService.instance.sendReport(batchId);
+    final second = await BatchService.instance.sendReport(batchId);
+    return first == 'Rapport envoye.' && second == 'Rapport deja envoye.';
+  });
+  await _step('operateur : reimpression sans motif bloquee', () async {
+    return !(await _draft(['ETU-0001'])).canProceed;
+  });
+  await _step('operateur : reimpression avec motif confirmee', () async {
+    await _print(await _draft(['ETU-0001'], reason: 'Carte perdue'));
+    return true;
+  });
+  await _step('operateur : autre organisation refusee', () async {
+    final other = OrgPaths('imprimerie-fictive');
+    return await _denied(() => other.batches.get()) &&
+        await _denied(() => other.organisation.get());
+  });
+  await _auth.logout();
+
+  await _step('admin : se reconnecte avec son email', () async {
+    await _login(adminEmail, '', _password);
+    return (await _auth.openSession(orgId)).role == 'admin';
+  });
+  await _step(
+    'admin : voit lots, rapports, flux et purge sans erreur',
+    () async {
+      final org = OrgPaths.current;
+      final batches = await org.batches
+          .where('status', isEqualTo: 'impression_confirmee')
+          .get();
+      final reports = await org.reports.get();
+      final feed = await org.activityFeed.get();
+      await RetentionService.instance.purgeExpiredOncePerSession();
+      return batches.size == 2 && reports.size == 3 && feed.size == 2;
+    },
+  );
+  await _step('admin : change le role puis bloque l\'operateur', () async {
+    final r = await _auth.changeUserRole(
+      targetUid: operatorUid,
+      currentTargetRole: 'user',
+      newRole: 'imprimerie',
+      activeAdminCount: 1,
+    );
+    await OrgPaths.current.members.doc(operatorUid).update({
+      'status': 'blocked',
+    });
+    return r.success;
+  });
+  await _step('admin : change son mot de passe', () async {
+    final wrong = await _auth.changePassword('Mauvais-1', 'Nouveau-1234');
+    final right = await _auth.changePassword(_password, 'Nouveau-1234');
+    return !wrong.success && right.success;
+  });
+  await _step('admin : demande un lien de reinitialisation', () async {
+    return (await _auth.sendPasswordReset(adminEmail)).success;
+  });
+  await _auth.logout();
+
+  await _step('operateur bloque : fiche lisible, aucune action', () async {
+    await _login('operateur', orgId, _password);
+    final user = await _auth.openSession(orgId);
+    return user.status == 'blocked' &&
+        await _denied(() => OrgPaths.current.cards.doc('x').get());
+  });
+  await _auth.logout();
+  _log('FIN');
+}
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  if (AppEnvironment.current.kind != EnvironmentKind.emulateur) {
+    throw StateError('Parcours réservé à l\'émulateur.');
+  }
+  await AppEnvironment.current.initializeFirebase();
+  runApp(
+    MaterialApp(
+      home: Scaffold(
+        body: ValueListenableBuilder(
+          valueListenable: _lines,
+          builder: (_, lines, _) =>
+              ListView(children: [for (final l in lines) Text(l)]),
+        ),
+      ),
+    ),
+  );
+  await _run();
+}

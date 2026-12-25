@@ -102,7 +102,7 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
 
   BatchService get _batches => widget.batchService ?? BatchService.instance;
 
-  StudentDraftStore get _store =>
+  late final StudentDraftStore _store =
       widget.draftStore ?? StudentDraftStore.instance;
 
   bool get _isEditable => _status == BatchStatus.brouillon;
@@ -110,6 +110,7 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
   @override
   void initState() {
     super.initState();
+    _store; // Fixé dès l'ouverture : brouillon du compte courant.
     _prepareDraft();
   }
 
@@ -379,7 +380,8 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
     try {
       final isMobile = Platform.isAndroid || Platform.isIOS;
       final fullAccess =
-          Platform.isAndroid && await Permission.manageExternalStorage.isGranted;
+          Platform.isAndroid &&
+          await Permission.manageExternalStorage.isGranted;
       // Image importée depuis la galerie : copie privée de l'application,
       // inutile de la déplacer sur place.
       bool inPlace(BatchCard c) =>

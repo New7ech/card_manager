@@ -45,6 +45,11 @@ class AppEnvironment {
 
   static const productionProjectId = 'gestioncarte-8c596';
 
+  /// Cette version range les données par organisation ; la base de production
+  /// actuelle n'a pas cette structure. À ouvrir au lot 1G, après la migration
+  /// vers le nouveau projet Firebase.
+  static const productionOpen = false;
+
   /// Projet fictif : le préfixe « demo- » interdit aux outils Firebase tout
   /// accès à un vrai projet.
   static const emulatorProjectId = 'demo-card-manager';
@@ -83,6 +88,7 @@ class AppEnvironment {
     FirebaseOptions? testOptions,
     String testAuthDomain = '',
     String testGoogleClientId = '',
+    bool productionOpen = AppEnvironment.productionOpen,
   }) {
     switch (name) {
       case '' || 'emulateur':
@@ -137,6 +143,12 @@ class AppEnvironment {
               : testGoogleClientId,
         );
       case 'production':
+        if (!productionOpen) {
+          throw const EnvironmentException(
+            'Production fermée : les données doivent d\'abord être migrées '
+            'vers les organisations (lot 1G).',
+          );
+        }
         return AppEnvironment(
           kind: EnvironmentKind.production,
           options: DefaultFirebaseOptions.currentPlatform,
@@ -161,8 +173,19 @@ class AppEnvironment {
     EnvironmentKind.production => null,
   };
 
+  /// Sur le web, FlutterFire ne se reconnecte à l'émulateur après un
+  /// rechargement que depuis `localhost`. Avec une autre adresse, les
+  /// connexions partiraient, sans avertissement, vers les serveurs de Google.
+  static String? webAddressProblem(EnvironmentKind kind, Uri page) =>
+      kind != EnvironmentKind.emulateur || page.host == 'localhost'
+      ? null
+      : 'Avec l\'émulateur, ouvrez cette page par http://localhost et non '
+            'par ${page.host}.';
+
   /// Initialise Firebase pour cet environnement, avant tout autre accès.
   Future<void> initializeFirebase() async {
+    final problem = kIsWeb ? webAddressProblem(kind, Uri.base) : null;
+    if (problem != null) throw EnvironmentException(problem);
     final app = await Firebase.initializeApp(options: options);
     // Une configuration native (google-services.json réintroduit) pourrait
     // avoir initialisé un autre projet avant Dart.

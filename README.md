@@ -27,9 +27,10 @@ L'environnement est choisi à la compilation avec `--dart-define=CARD_ENV=...`.
 | --- | --- | --- |
 | `emulateur` (par défaut) | Émulateurs locaux, données fictives | Bandeau « EMULATEUR » |
 | `test` | Projet Firebase de test, décrit dans `config/test.json` | Bandeau « TEST » |
-| `production` | Vraies données | Aucun bandeau |
+| `production` | Vraies données | **Fermée** dans cette version |
 
-La production n'est jamais utilisée sans option explicite, et une version
+La production s'ouvrira après la migration des données vers les organisations
+(lot 1G) : d'ici là, `CARD_ENV=production` refuse de démarrer. Une version
 `--release` sans environnement est refusée.
 
 ## Développer sur l'émulateur
@@ -57,6 +58,23 @@ adb reverse tcp:8080 tcp:8080
 flutter run --dart-define=EMULATOR_HOST=127.0.0.1
 ```
 
+Dans un navigateur, ouvrir l'application par `http://localhost`, pas par
+`127.0.0.1`.
+
+## Organisations
+
+Chaque client a son organisation, isolée des autres. Le super-admin crée
+l'organisation et envoie un code d'invitation à son administrateur ; celui-ci
+invite ensuite son équipe (panneau admin, onglet « Invitations »). Il n'y a pas
+d'inscription libre. Le compte super-admin est désigné hors de l'application,
+par un document `platform_admins/{uid}`.
+
+`outils/parcours_organisations.dart` rejoue tout le parcours sur l'émulateur :
+
+```powershell
+flutter run -d chrome -t outils/parcours_organisations.dart
+```
+
 Limites connues sur le web : en mode debug, le module `pdfx` bloque le démarrage
 tant que `pdf.js` n'est pas ajouté à `web/index.html` ; en mode `--profile`, le
 module Firebase 6.3.0 ne signale pas l'état de connexion.
@@ -73,20 +91,11 @@ npx firebase-tools@16.0.1 emulators:exec --only firestore --project demo-card-ma
 GitHub Actions relance ces vérifications et compile l'APK de test à chaque
 envoi de branche (`.github/workflows/verifications.yml`).
 
-## Compiler pour la production
+## Compiler et publier
 
-```powershell
-flutter build apk --release --dart-define=CARD_ENV=production
-flutter build web --release --dart-define=CARD_ENV=production
-flutter build windows --release --dart-define=CARD_ENV=production
-```
+Ne publiez ni application ni règles depuis cette version dans le projet actuel :
+ses données n'ont pas encore la structure par organisation. Les corrections
+urgentes partent de `main`. Les commandes de production reviendront au lot 1G.
 
 La version Windows exige Visual Studio avec la charge « Développement Desktop en
 C++ » ; copier tout le dossier `build\windows\x64\runner\Release`.
-
-Publier exige aussi de nommer la production (`-P production`) :
-
-```powershell
-firebase deploy -P production --only firestore:rules,firestore:indexes
-firebase deploy -P production --only hosting
-```

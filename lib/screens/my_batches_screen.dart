@@ -8,6 +8,7 @@ import '../core/services/batch_service.dart';
 import '../core/services/batch_state.dart';
 import '../core/services/card_identifier.dart';
 import '../core/services/database_service.dart';
+import '../core/services/org_paths.dart';
 import '../core/services/role_policy.dart';
 
 /// Lots de l'opérateur non terminés : permet de confirmer plus tard
@@ -20,6 +21,7 @@ class MyBatchesScreen extends StatefulWidget {
 }
 
 class _MyBatchesScreenState extends State<MyBatchesScreen> {
+  final OrgPaths _org = OrgPaths.current;
   bool _isBusy = false;
 
   void _showSnackBar(String message, {bool isError = false}) {
@@ -136,10 +138,7 @@ class _MyBatchesScreenState extends State<MyBatchesScreen> {
     return Scaffold(
       appBar: AppBar(title: const Text('Mes lots en cours')),
       body: StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-        stream: FirebaseFirestore.instance
-            .collection('batches')
-            .where('ownerUid', isEqualTo: uid)
-            .snapshots(),
+        stream: _org.batches.where('ownerUid', isEqualTo: uid).snapshots(),
         builder: (context, snapshot) {
           if (snapshot.hasError) {
             return const Center(child: Text('Impossible de charger les lots.'));

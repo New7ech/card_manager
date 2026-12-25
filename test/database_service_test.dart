@@ -70,6 +70,23 @@ void main() {
     },
   );
 
+  test('chaque organisation a son propre journal sur l\'appareil', () async {
+    final db = DatabaseService.withDirectory(dir);
+    await db.openFor('org-a');
+    await db.logActivity('chef_a', 'Classement', 'Lot de A', count: 3);
+    await db.openFor('org-b');
+    expect(db.logs, isEmpty);
+    expect(db.stats.totalClassement, 0);
+
+    // Changement d'organisation pendant une écriture : rien ne se mélange.
+    final writing = db.logActivity('chef_b', 'Classement', 'Lot de B');
+    await db.openFor('org-a');
+    await writing;
+    expect(db.logs.single.details, 'Lot de A');
+    await db.openFor('org-b');
+    expect(db.logs.single.details, 'Lot de B');
+  });
+
   test('fichier absent : base vide, aucune erreur', () async {
     final db = DatabaseService.withDirectory(dir);
     await db.init();

@@ -2,6 +2,7 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 
 import '../core/services/card_identifier.dart';
+import '../core/services/org_paths.dart';
 
 /// Onglet « Historique » du panneau admin : impressions par carte
 /// (identifiant) ou par opérateur, lues dans le journal `print_events`
@@ -18,8 +19,9 @@ class _AdminHistoryTabState extends State<AdminHistoryTab> {
   Future<_HistoryResult>? _result;
   String? _selectedOperatorUid;
 
-  CollectionReference<Map<String, dynamic>> get _events =>
-      FirebaseFirestore.instance.collection('print_events');
+  final OrgPaths _org = OrgPaths.current;
+
+  JsonCollection get _events => _org.printEvents;
 
   @override
   void dispose() {
@@ -48,8 +50,7 @@ class _AdminHistoryTabState extends State<AdminHistoryTab> {
     }
     setState(() {
       _result = () async {
-        final card = await FirebaseFirestore.instance
-            .collection('cards')
+        final card = await _org.cards
             .doc(id.key)
             .get(const GetOptions(source: Source.server));
         final events = await _events
@@ -115,7 +116,7 @@ class _AdminHistoryTabState extends State<AdminHistoryTab> {
           style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
         ),
         StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-          stream: FirebaseFirestore.instance.collection('users').snapshots(),
+          stream: _org.members.snapshots(),
           builder: (context, snapshot) {
             final users = snapshot.data?.docs ?? [];
             return DropdownButton<String>(

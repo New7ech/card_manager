@@ -1,7 +1,4 @@
-// Deux structures de données, une seule suite de tests.
-//   legacy : collections à la racine, firestore.rules (production actuelle) ;
-//   orgs   : tout sous orgs/{orgId}, firestore_orgs.rules (lot 1B).
-// À la bascule de l'application (lot 1C), « legacy » disparaît.
+// Accès aux règles et chemins d'organisation, communs à tous les tests.
 const fs = require('node:fs');
 const path = require('node:path');
 const { initializeTestEnvironment } = require('@firebase/rules-unit-testing');
@@ -32,14 +29,8 @@ module.exports = {
   readRules,
   initialize,
   scopeTo,
-  legacy: {
-    openSignup: true,
-    initialize: () => initialize(readRules('firestore.rules')),
-    scope: (store) => store,
-  },
   orgs: {
-    openSignup: false,
-    initialize: () => initialize(readRules('firestore_orgs.rules')),
+    initialize: () => initialize(readRules('firestore.rules')),
     scope: (store) => scopeTo('org-a', store),
   },
 };

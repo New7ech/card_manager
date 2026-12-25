@@ -1,6 +1,7 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 
 import 'batch_state.dart';
+import 'org_paths.dart';
 
 /// Erreur métier d'une opération de lot (message affichable).
 class BatchException implements Exception {
@@ -100,8 +101,9 @@ class FirestoreBatchBackend implements BatchBackend {
 
   FirebaseFirestore get _db => FirebaseFirestore.instance;
 
-  DocumentReference<Map<String, dynamic>> _batch(String id) =>
-      _db.collection('batches').doc(id);
+  OrgPaths get _org => OrgPaths.current;
+
+  JsonDocument _batch(String id) => _org.batches.doc(id);
 
   @override
   Future<void> submit({
@@ -196,8 +198,7 @@ class FirestoreBatchBackend implements BatchBackend {
 
       // Lectures (toutes avant les écritures).
       final cardSnaps = [
-        for (final key in pending)
-          await tx.get(_db.collection('cards').doc(key)),
+        for (final key in pending) await tx.get(_org.cards.doc(key)),
       ];
 
       String valueOf(String key) =>
@@ -232,7 +233,7 @@ class FirestoreBatchBackend implements BatchBackend {
         final before = (card?['printCount'] as num?)?.toInt() ?? 0;
         final reprint = before > 0;
         if (reprint) reprints++;
-        tx.set(_db.collection('cards').doc(key), {
+        tx.set(_org.cards.doc(key), {
           'idType': items.firstWhere((it) => it['key'] == key)['idType'],
           'printCount': before + 1,
           if (card == null)
@@ -245,7 +246,7 @@ class FirestoreBatchBackend implements BatchBackend {
           'lastBatchId': batchId,
           'hasOperator': true,
         });
-        tx.set(_db.collection('print_events').doc('${batchId}_$key'), {
+        tx.set(_org.printEvents.doc('${batchId}_$key'), {
           'batchId': batchId,
           'cardKey': key,
           'idType': items.firstWhere((it) => it['key'] == key)['idType'],
@@ -274,7 +275,7 @@ class FirestoreBatchBackend implements BatchBackend {
       });
       if (complete) {
         // Rapport d'audit : même transaction que la confirmation complète.
-        tx.set(_db.collection('reports').doc('${batchId}_audit'), {
+        tx.set(_org.reports.doc('${batchId}_audit'), {
           'batchId': batchId,
           'kind': 'audit',
           'ownerUid': b['ownerUid'],
@@ -330,7 +331,7 @@ class FirestoreBatchBackend implements BatchBackend {
   @override
   Future<bool> publishFinalReport(String batchId, {required String actorUid}) {
     return _db.runTransaction((tx) async {
-      final reportRef = _db.collection('reports').doc('${batchId}_final');
+      final reportRef = _org.reports.doc('${batchId}_final');
       final existing = await tx.get(reportRef);
       if (existing.exists) return false;
       final batch = (await tx.get(_batch(batchId))).data();
@@ -354,7 +355,7 @@ class FirestoreBatchBackend implements BatchBackend {
     required String uid,
     required String username,
   }) {
-    final eventRef = _db.collection('duplication_events').doc();
+    final eventRef = _org.duplicationEvents.doc();
     // Transaction (et non écriture simple) : échoue hors ligne au lieu
     // d'être mise en file, pour ne jamais générer de PDF non tracé.
     return _db.runTransaction((tx) async {
@@ -364,7 +365,7 @@ class FirestoreBatchBackend implements BatchBackend {
         'copies': copies,
         'createdAt': FieldValue.serverTimestamp(),
       });
-      tx.set(_db.collection('activity_feed').doc(), {
+      tx.set(_org.activityFeed.doc(), {
         'userId': uid,
         'username': username,
         'action': 'Duplication',
@@ -383,7 +384,7 @@ class FirestoreBatchBackend implements BatchBackend {
     required String uid,
     required String username,
   }) async {
-    await _db.collection('activity_feed').add({
+    await _org.activityFeed.add({
       'userId': uid,
       'username': username,
       'action': 'Impression',

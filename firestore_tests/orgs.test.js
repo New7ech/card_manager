@@ -1,4 +1,4 @@
-// Organisations, invitations et arrivée d'un membre (firestore_orgs.rules).
+// Organisations, invitations et arrivée d'un membre (firestore.rules).
 const { describe, test, before, after, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
 const { assertFails, assertSucceeds } = require('@firebase/rules-unit-testing');

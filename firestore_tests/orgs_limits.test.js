@@ -9,7 +9,7 @@ const assert = require('node:assert/strict');
 const { readRules, initialize, scopeTo } = require('./layouts');
 const { ST, key, newBatchId, batchDoc, confirmChunk } = require('./lot_client');
 
-const RULES = readRules('firestore_orgs.rules');
+const RULES = readRules('firestore.rules');
 
 /** Ajoute `count` accès distincts après `anchor` (une condition des règles). */
 function withExtraReads(anchor, count) {

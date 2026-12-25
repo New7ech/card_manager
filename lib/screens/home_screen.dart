@@ -18,6 +18,7 @@ import '../core/services/database_service.dart';
 import '../core/services/role_policy.dart';
 import '../core/services/student_draft_store.dart';
 import 'admin_screen.dart';
+import 'my_account_screen.dart';
 import 'my_batches_screen.dart';
 import 'role_guard.dart';
 import 'student_batch_screen.dart';
@@ -115,11 +116,10 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
           // Les cartes déjà rangées ne sont pas réimportées.
           files = selection?.files
               .where(
-                (f) =>
-                    !FileService.isInFolder(
-                      f.path,
-                      StudentBatchScreen.alreadyPrintedFolder,
-                    ),
+                (f) => !FileService.isInFolder(
+                  f.path,
+                  StudentBatchScreen.alreadyPrintedFolder,
+                ),
               )
               .map((f) => XFile(f.path))
               .toList();
@@ -750,37 +750,54 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
       child: Row(
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
-          Row(
-            children: [
-              CircleAvatar(
-                backgroundColor: isAdmin
-                    ? Colors.purple.shade50
-                    : Colors.blue.shade50,
-                radius: 18,
-                child: Icon(
-                  isAdmin ? Icons.admin_panel_settings : Icons.person,
-                  color: isAdmin ? Colors.purple : Colors.blue,
-                  size: 20,
+          Expanded(
+            child: Tooltip(
+              message: 'Mon compte',
+              child: InkWell(
+                onTap: () => Navigator.of(context).push(
+                  MaterialPageRoute(builder: (_) => const MyAccountScreen()),
+                ),
+                child: Row(
+                  children: [
+                    CircleAvatar(
+                      backgroundColor: isAdmin
+                          ? Colors.purple.shade50
+                          : Colors.blue.shade50,
+                      radius: 18,
+                      child: Icon(
+                        isAdmin ? Icons.admin_panel_settings : Icons.person,
+                        color: isAdmin ? Colors.purple : Colors.blue,
+                        size: 20,
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            currentUser?.username ?? 'Utilisateur',
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontWeight: FontWeight.bold,
+                              fontSize: 14,
+                            ),
+                          ),
+                          Text(
+                            '${role?.label ?? 'Aucun role'} · ${currentUser?.orgId ?? ''}',
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: Colors.grey.shade600,
+                              fontSize: 11,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
                 ),
               ),
-              const SizedBox(width: 10),
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    currentUser?.username ?? 'Utilisateur',
-                    style: const TextStyle(
-                      fontWeight: FontWeight.bold,
-                      fontSize: 14,
-                    ),
-                  ),
-                  Text(
-                    role?.label ?? 'Aucun role',
-                    style: TextStyle(color: Colors.grey.shade600, fontSize: 11),
-                  ),
-                ],
-              ),
-            ],
+            ),
           ),
           Row(
             children: [

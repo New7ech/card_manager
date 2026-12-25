@@ -5,13 +5,14 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import 'local_data_directory.dart';
 
 /// Profil applicatif léger (source de vérité : Firebase Auth + Firestore
-/// `users/{uid}`). Aucun mot de passe n'est stocké localement.
+/// `orgs/{orgId}/members/{uid}`). Aucun mot de passe n'est stocké localement.
 class User {
   final String id;
   final String username;
   final String role; // 'admin' | 'imprimerie' | 'user' ; vide = aucun accès
   final String status; // 'active' | 'blocked' | 'deleted'
   final DateTime createdAt;
+  final String orgId;
 
   User({
     required this.id,
@@ -19,6 +20,7 @@ class User {
     required this.role,
     required this.status,
     required this.createdAt,
+    this.orgId = '',
   });
 }
 
@@ -145,6 +147,22 @@ class DatabaseService {
   ActivityStats stats = ActivityStats();
   bool _isInitialized = false;
 
+  /// Journal de l'organisation ouverte : `app_db_{orgId}.json`. Le fichier
+  /// sans suffixe est celui des versions antérieures aux organisations.
+  String _fileName = 'app_db.json';
+
+  /// Ouvre le journal de [orgId] : deux organisations utilisées sur le même
+  /// appareil ne voient jamais le journal l'une de l'autre.
+  Future<void> openFor(String orgId) async {
+    final fileName = 'app_db_$orgId.json';
+    if (_isInitialized && _fileName == fileName) return;
+    _fileName = fileName;
+    _isInitialized = false;
+    _logs = [];
+    stats = ActivityStats();
+    await init();
+  }
+
   List<ActivityLog> get logs => List.unmodifiable(_logs);
 
   Future<void> init() async {
@@ -155,7 +173,7 @@ class DatabaseService {
       return;
     }
     try {
-      final file = await _getDbFile();
+      final file = await _getDbFile(_fileName);
       if (await file.exists()) {
         final content = await file.readAsString();
         final data = json.decode(content);
@@ -184,19 +202,21 @@ class DatabaseService {
     }
   }
 
-  Future<File> _getDbFile() async {
+  Future<File> _getDbFile(String fileName) async {
     final directory = await _directory();
-    return File('${directory.path}/app_db.json');
+    return File('${directory.path}/$fileName');
   }
 
   Future<void> save() async {
     if (kIsWeb) return;
-    final file = await _getDbFile();
-    final data = {
+    // Contenu et nom figés ensemble, avant toute attente : un changement
+    // d'organisation entre-temps ne peut pas les mélanger.
+    final content = json.encode({
       'logs': _logs.map((l) => l.toJson()).toList(),
       'stats': stats.toJson(),
-    };
-    await file.writeAsString(json.encode(data));
+    });
+    final file = await _getDbFile(_fileName);
+    await file.writeAsString(content);
   }
 
   Future<void> logActivity(

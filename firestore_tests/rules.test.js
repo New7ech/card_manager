@@ -1,1 +1,1 @@
-require('./suites/rules')(require('./layouts').legacy);
+require('./suites/rules')(require('./layouts').orgs);
