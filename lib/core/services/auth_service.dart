@@ -10,9 +10,13 @@ import 'account_identity.dart';
 import 'admin_actions.dart';
 import 'app_environment.dart';
 import 'database_service.dart';
+import 'firestore_cache.dart';
 import 'last_organisation.dart';
 import 'org_paths.dart';
+import 'private_pdfs.dart';
+import 'retention.dart';
 import 'role_policy.dart';
+import 'student_draft_store.dart';
 
 class AuthResult {
   final bool success;
@@ -152,12 +156,14 @@ class AuthService {
         if (targetData == null) {
           throw const _RoleChangeException('Utilisateur introuvable.');
         }
+        final end = await AdminActions.journalEnd(tx);
         final targetName = targetData['username'] ?? targetUid;
         // Rôle et trace dans la même transaction (exigé par les règles).
         AdminActions.write(
           tx,
           target: _usersCollection.doc(targetUid),
           data: {'role': newRole},
+          expireAt: end,
           action: 'Modif Role',
           details: 'Role de $targetName change en : $newRole',
         );
@@ -217,7 +223,12 @@ class AuthService {
     }
 
     try {
-      await OrgPaths.current.activityFeed.add({
+      final org = OrgPaths.current;
+      final periods = RetentionPeriods.fromOrganisation(
+        (await org.organisation.get()).data(),
+      );
+      await org.activityFeed.add({
+        'expireAt': periods.journalEnd,
         'userId': firebaseUser.uid,
         'username': username,
         'action': action,
@@ -255,6 +266,7 @@ class AuthService {
       action: 'Connexion',
       details: 'Utilisateur connecte avec succes.',
     );
+    await FirestoreCache.ready;
     try {
       await _auth.signInWithEmailAndPassword(email: email, password: password);
       return AuthResult(success: true, message: 'Connexion reussie.');
@@ -293,6 +305,7 @@ class AuthService {
       return AuthResult(success: false, message: error!);
     }
 
+    await FirestoreCache.ready;
     final firebase_auth.User account;
     try {
       final credential = await _auth.createUserWithEmailAndPassword(
@@ -503,8 +516,16 @@ class AuthService {
       );
     }
     _pendingLog = null;
+    if (!kIsWeb) {
+      // Immédiat s'il n'y a rien à envoyer ; hors ligne, on n'attend pas.
+      await _firestore
+          .waitForPendingWrites()
+          .timeout(const Duration(seconds: 2))
+          .catchError((_) {});
+    }
     _setCurrentUser(null);
     await _auth.signOut();
+    await FirestoreCache.clearAfterLogout();
     if (!kIsWeb && AppEnvironment.current.googleSignInAvailable) {
       await _googleSignIn.signOut();
     }
@@ -619,6 +640,85 @@ class AuthService {
         _ => 'Modification impossible. Veuillez reessayer.',
       };
 
+  /// `null` si l'utilisateur ferme la fenêtre Google.
+  Future<firebase_auth.AuthCredential?> _googleCredential() async {
+    final googleUser = await _googleSignIn.signIn();
+    if (googleUser == null) return null;
+    final googleAuth = await googleUser.authentication;
+    return firebase_auth.GoogleAuthProvider.credential(
+      accessToken: googleAuth.accessToken,
+      idToken: googleAuth.idToken,
+    );
+  }
+
+  /// Vrai pendant [deleteMyAccount] : le surveillant de session ne doit pas
+  /// déconnecter le compte avant la suppression de son identifiant.
+  bool get isDeletingAccount => _deletingAccount;
+  bool _deletingAccount = false;
+
+  /// Supprime le compte de l'utilisateur connecté : fiche fermée et email
+  /// effacé (avec une trace), brouillon local, puis identifiant de connexion.
+  /// [password] : inutile pour un compte Google.
+  Future<AuthResult> deleteMyAccount(String password) async {
+    final account = _auth.currentUser;
+    if (account == null || _currentUser == null) {
+      return AuthResult(success: false, message: 'Aucune session active.');
+    }
+    if (_currentUser!.role == AppRole.admin.value) {
+      return AuthResult(
+        success: false,
+        message:
+            "Un autre administrateur doit d'abord changer votre role : "
+            "l'organisation garde toujours un administrateur.",
+      );
+    }
+    try {
+      if (hasPassword) {
+        await _reauthenticate(password);
+      } else if (kIsWeb) {
+        await account.reauthenticateWithPopup(
+          firebase_auth.GoogleAuthProvider(),
+        );
+      } else {
+        final credential = await _googleCredential();
+        if (credential == null) {
+          return AuthResult(success: false, message: 'Suppression annulee.');
+        }
+        await account.reauthenticateWithCredential(credential);
+      }
+    } on firebase_auth.FirebaseAuthException catch (e) {
+      return AuthResult(success: false, message: _reauthErrorMessage(e));
+    } catch (_) {
+      return AuthResult(success: false, message: 'Suppression impossible.');
+    }
+    final drafts = StudentDraftStore.instance;
+    _deletingAccount = true;
+    try {
+      await AdminActions.leaveOrganisation();
+      final draft = await drafts.load();
+      await PrivatePdfs.instance.delete(draft?.pdfPath);
+      await drafts.clear();
+      var loginDeleted = true;
+      try {
+        await account.delete();
+      } catch (_) {
+        loginDeleted = false;
+      }
+      await logout();
+      return AuthResult(
+        success: true,
+        message: loginDeleted
+            ? 'Compte supprime.'
+            : 'Compte ferme. Son identifiant de connexion n\'a pas pu etre '
+                  'supprime : signalez-le a votre administrateur.',
+      );
+    } on AdminActionException catch (e) {
+      return AuthResult(success: false, message: e.message);
+    } finally {
+      _deletingAccount = false;
+    }
+  }
+
   Future<AuthResult> signInWithGoogle() async {
     if (!AppEnvironment.current.googleSignInAvailable) {
       return AuthResult(
@@ -626,9 +726,9 @@ class AuthService {
         message: 'Connexion Google indisponible dans cet environnement.',
       );
     }
+    await FirestoreCache.ready;
     try {
       final firebase_auth.UserCredential userCredential;
-      GoogleSignInAccount? googleUser;
       if (kIsWeb) {
         // Version web : fenêtre Google ouverte par Firebase Auth, sans
         // identifiant client à configurer dans web/index.html.
@@ -636,19 +736,13 @@ class AuthService {
           firebase_auth.GoogleAuthProvider()..addScope('email'),
         );
       } else {
-        googleUser = await _googleSignIn.signIn();
-        if (googleUser == null) {
+        final credential = await _googleCredential();
+        if (credential == null) {
           return AuthResult(
             success: false,
             message: 'Connexion Google annulee.',
           );
         }
-
-        final googleAuth = await googleUser.authentication;
-        final credential = firebase_auth.GoogleAuthProvider.credential(
-          accessToken: googleAuth.accessToken,
-          idToken: googleAuth.idToken,
-        );
         userCredential = await _auth.signInWithCredential(credential);
       }
       if (userCredential.user == null) {

@@ -2,6 +2,7 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 
 import 'batch_state.dart';
 import 'org_paths.dart';
+import 'retention.dart';
 
 const cancelReasonRequired =
     'Le PDF est deja sorti de l\'application : indiquez un motif '
@@ -195,6 +196,9 @@ class FirestoreBatchBackend implements BatchBackend {
     return _transaction((tx) async {
       final ref = _batch(batchId);
       final snap = await tx.get(ref);
+      final periods = await RetentionPeriods.read(tx, _org);
+      final cardsExpireAt =
+          snap.data()?['cardsExpireAt'] as Timestamp? ?? periods.cardEnd;
       if (snap.exists) {
         // Lot déjà connu du serveur (nouvelle validation ou réponse perdue).
         final status = snap.data()?['status'];
@@ -223,6 +227,8 @@ class FirestoreBatchBackend implements BatchBackend {
           'lateReasons': false,
           'approvals': <String, dynamic>{},
           'refusals': <String, dynamic>{},
+          'expireAt': periods.journalEnd,
+          'cardsExpireAt': cardsExpireAt,
           'createdAt': FieldValue.serverTimestamp(),
           'updatedAt': FieldValue.serverTimestamp(),
         });
@@ -231,6 +237,7 @@ class FirestoreBatchBackend implements BatchBackend {
         tx.set(_org.studentImages.doc(fingerprint), {
           'batchId': batchId,
           'createdAt': FieldValue.serverTimestamp(),
+          'expireAt': cardsExpireAt,
         });
       }
     });
@@ -255,6 +262,7 @@ class FirestoreBatchBackend implements BatchBackend {
         'channel': channel,
         'cardCount': b['cardCount'],
         'pdfSha256': b['pdfSha256'],
+        'expireAt': b['expireAt'],
         'createdAt': FieldValue.serverTimestamp(),
       });
       tx.update(ref, {
@@ -399,6 +407,7 @@ class FirestoreBatchBackend implements BatchBackend {
           'lastPrintedByName': b['ownerName'],
           'lastBatchId': batchId,
           'hasOperator': true,
+          'expireAt': b['cardsExpireAt'],
         });
         tx.set(_org.printEvents.doc('${batchId}_$key'), {
           'batchId': batchId,
@@ -412,6 +421,7 @@ class FirestoreBatchBackend implements BatchBackend {
           'operatorName': b['ownerName'],
           'confirmedByUid': actorUid,
           'createdAt': now,
+          'expireAt': b['expireAt'],
         });
       }
 
@@ -444,6 +454,7 @@ class FirestoreBatchBackend implements BatchBackend {
           'ownerName': b['ownerName'],
           'createdByUid': actorUid,
           'createdAt': now,
+          'expireAt': b['expireAt'],
           'seenBy': <String>[],
         });
       }
@@ -506,6 +517,7 @@ class FirestoreBatchBackend implements BatchBackend {
         'ownerName': batch['ownerName'],
         'createdByUid': actorUid,
         'createdAt': FieldValue.serverTimestamp(),
+        'expireAt': batch['expireAt'],
         'seenBy': <String>[],
       });
       return true;
@@ -524,7 +536,9 @@ class FirestoreBatchBackend implements BatchBackend {
     // Transaction (et non écriture simple) : échoue hors ligne au lieu
     // d'être mise en file, pour ne jamais générer de PDF non tracé.
     return _transaction((tx) async {
+      final end = (await RetentionPeriods.read(tx, _org)).journalEnd;
       tx.set(eventRef, {
+        'expireAt': end,
         'operatorUid': uid,
         'operatorName': username,
         'copies': copies,
@@ -533,6 +547,7 @@ class FirestoreBatchBackend implements BatchBackend {
         'createdAt': FieldValue.serverTimestamp(),
       });
       tx.set(_org.activityFeed.doc(), {
+        'expireAt': end,
         'userId': uid,
         'username': username,
         'action': 'Duplication',
@@ -551,7 +566,11 @@ class FirestoreBatchBackend implements BatchBackend {
     required String uid,
     required String username,
   }) async {
+    final periods = RetentionPeriods.fromOrganisation(
+      (await _org.organisation.get()).data(),
+    );
     await _org.activityFeed.add({
+      'expireAt': periods.journalEnd,
       'userId': uid,
       'username': username,
       'action': 'Impression',

@@ -1,12 +1,16 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 
+import '../core/services/admin_actions.dart';
 import '../core/services/card_identifier.dart';
 import '../core/services/org_paths.dart';
+import '../core/services/role_policy.dart';
+import 'reason_dialog.dart';
 
 /// Onglet « Historique » du panneau admin : impressions par carte
 /// (identifiant) ou par opérateur, lues dans le journal `print_events`
-/// (4 derniers mois) et la trace minimale `cards/{key}`.
+/// et l'historique `cards/{key}`, qu'un admin peut effacer à la demande de
+/// la personne.
 class AdminHistoryTab extends StatefulWidget {
   const AdminHistoryTab({super.key});
 
@@ -60,11 +64,64 @@ class _AdminHistoryTabState extends State<AdminHistoryTab> {
             .get(const GetOptions(source: Source.server));
         return _HistoryResult(
           title: id.toString(),
+          cardKey: id.key,
           card: card.data(),
           events: events.docs.map((d) => d.data()).toList(),
         );
       }();
     });
+  }
+
+  /// Demande d'effacement d'un étudiant.
+  Future<void> _erase(String cardKey) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Effacer cet historique ?'),
+        content: const Text(
+          'Definitif. La carte sera consideree comme jamais imprimee : une '
+          'nouvelle impression ne sera plus signalee comme reimpression.\n\n'
+          "Les journaux deja ecrits restent jusqu'a leur date de fin.",
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Annuler'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Continuer'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    final reason = await askReason(
+      context,
+      title: "Motif de l'effacement",
+      hint: 'Sans nom ni numero. Ex : demande ecrite du 12/01',
+      confirmLabel: 'Effacer',
+    );
+    if (reason == null || !mounted) return;
+    final length = reason.trim().length;
+    String message;
+    if (length < 3 || length > 200) {
+      message = 'Motif obligatoire (3 a 200 caracteres).';
+    } else {
+      try {
+        await AdminActions.eraseCard(cardKey, reason);
+        message = 'Historique efface.';
+        if (mounted) setState(() => _result = null);
+      } on AdminActionException catch (e) {
+        message = e.message;
+      } on AccessDeniedException catch (e) {
+        message = e.message;
+      }
+    }
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(message)));
   }
 
   void _searchByOperator(String uid, String username) {
@@ -177,9 +234,16 @@ class _AdminHistoryTabState extends State<AdminHistoryTab> {
           )
         else if (result.events.isEmpty && result.title.startsWith('Matricule'))
           const Text('Jamais imprimee.'),
+        if (card != null) ...[
+          Text('Effacement prevu apres le ${_formatDate(card['expireAt'])}.'),
+          TextButton.icon(
+            icon: const Icon(Icons.delete_outline),
+            label: const Text('Effacer cet historique'),
+            onPressed: () => _erase(result.cardKey!),
+          ),
+        ],
         const SizedBox(height: 8),
-        if (result.events.isEmpty)
-          const Text('Aucun evenement sur les 4 derniers mois.'),
+        if (result.events.isEmpty) const Text('Aucun evenement conserve.'),
         for (final event in result.events)
           Card(
             child: ListTile(
@@ -216,8 +280,14 @@ class _AdminHistoryTabState extends State<AdminHistoryTab> {
 
 class _HistoryResult {
   final String title;
+  final String? cardKey;
   final Map<String, dynamic>? card;
   final List<Map<String, dynamic>> events;
 
-  const _HistoryResult({required this.title, this.card, required this.events});
+  const _HistoryResult({
+    required this.title,
+    this.cardKey,
+    this.card,
+    required this.events,
+  });
 }

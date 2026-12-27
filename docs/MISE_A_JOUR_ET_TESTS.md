@@ -81,10 +81,30 @@ vérifier manuellement :
 - un numéro saisi différent du numéro lu : alerte sur la carte ;
 - la lecture OCR d'un PDF lisible et le signalement des cartes non reconnues ;
 - l'affichage des statistiques dans le panneau administrateur ;
-- le blocage d'un compte de test et sa déconnexion automatique.
+- le blocage d'un compte de test et sa déconnexion automatique ;
+- l'onglet admin « Données » : changement des durées, export du fichier JSON ;
+- l'effacement d'une carte depuis « Historique », avec motif ;
+- « Supprimer mon compte » avec un compte non admin ;
+- la déconnexion puis la connexion d'un autre compte, sans redémarrer l'app ;
+- après confirmation d'un lot, « Enregistrer une copie » n'est plus proposé.
 
 Une version ne doit pas être distribuée si une régression bloque l'un de ces
 parcours principaux.
+
+## Effacement automatique des données
+
+Chaque enregistrement porte sa date de fin, mais c'est Firestore qui l'efface.
+Cela exige la formule payante **Blaze** et le déploiement des index :
+
+```powershell
+npx firebase-tools@16.0.1 deploy --only firestore:indexes --project <projet-de-test>
+```
+
+Vérifier ensuite dans la console Firebase (Firestore, « Time-to-live ») que les
+neuf collections sont actives sur le champ `expireAt`. Firestore efface en
+général dans les 24 heures après l'échéance, pas à la minute près. L'émulateur
+n'exécute pas cet effacement : l'essayer sur le projet de test, jamais sur
+`gestioncarte-8c596`.
 
 ## Numéro de version
 

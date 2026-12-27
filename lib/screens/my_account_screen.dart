@@ -67,6 +67,47 @@ class _MyAccountScreenState extends State<MyAccountScreen> {
     );
   }
 
+  Future<void> _deleteAccount() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Supprimer mon compte ?'),
+        content: const Text(
+          'Definitif : votre email, votre brouillon et votre acces sont '
+          "effaces. Votre nom d'utilisateur reste sur les impressions deja "
+          "tracees, jusqu'a la fin de leur duree de conservation.",
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Annuler'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: Colors.red.shade800),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Supprimer'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    // Conservés : cet écran disparaît avec la session.
+    final messenger = ScaffoldMessenger.of(context);
+    final navigator = Navigator.of(context);
+    setState(() => _busy = true);
+    final result = await AuthService.instance.deleteMyAccount(
+      _currentPassword.text,
+    );
+    if (mounted) setState(() => _busy = false);
+    if (result.success) navigator.popUntil((route) => route.isFirst);
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text(result.message),
+        backgroundColor: result.success ? null : Colors.red.shade800,
+      ),
+    );
+  }
+
   Widget _password(TextEditingController controller, String label) => TextField(
     controller: controller,
     obscureText: true,
@@ -148,6 +189,26 @@ class _MyAccountScreenState extends State<MyAccountScreen> {
               child: const Text('Envoyer le lien de vérification'),
             ),
           ],
+          const Divider(height: 48),
+          const Text('Supprimer mon compte', style: title),
+          Text(
+            _user?.role == AppRole.admin.value
+                ? "Un autre administrateur doit d'abord changer votre rôle : "
+                      "l'organisation garde toujours un administrateur."
+                : auth.hasPassword
+                ? 'Saisissez votre mot de passe actuel en haut de cette page.'
+                : 'Google vous demandera de confirmer votre identité.',
+          ),
+          const SizedBox(height: 12),
+          OutlinedButton(
+            style: OutlinedButton.styleFrom(
+              foregroundColor: Colors.red.shade800,
+            ),
+            onPressed: _busy || _user?.role == AppRole.admin.value
+                ? null
+                : _deleteAccount,
+            child: const Text('Supprimer mon compte'),
+          ),
         ],
       ),
     );

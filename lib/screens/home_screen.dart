@@ -12,6 +12,8 @@ import 'package:share_plus/share_plus.dart';
 import '../core/services/file_service.dart';
 import '../core/services/hash_service.dart';
 import '../core/services/pdf_service.dart';
+import '../core/services/private_pdfs.dart';
+import 'ocr_report.dart';
 import '../core/services/auth_service.dart';
 import '../core/services/batch_service.dart';
 import '../core/services/card_identifier.dart';
@@ -465,10 +467,8 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
           mimeType: 'application/pdf',
         );
       } else {
-        final dir = await getApplicationDocumentsDirectory();
-        final path = '${dir.path}/$fileName';
-        await File(path).writeAsBytes(bytes);
-        pdfFile = XFile(path);
+        final file = await PrivatePdfs.instance.write(fileName, bytes);
+        pdfFile = XFile(file.path);
       }
 
       _setLoading(false);
@@ -523,7 +523,6 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
   void _showOcrResultDialog(Map<String, dynamic> result) {
     final int total = result['total_cards'] ?? 0;
     final List<dynamic> students = result['students'] ?? [];
-    final String reportText = result['report_text'] ?? '';
 
     final currentUser = AuthService.instance.currentUser;
     final username = currentUser?.username ?? 'Inconnu';
@@ -627,9 +626,14 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
               backgroundColor: Colors.purple.shade600,
               foregroundColor: Colors.white,
             ),
-            onPressed: () {
+            onPressed: () async {
+              final withNames = await askOcrReportNames(ctx);
+              if (withNames == null || !ctx.mounted) return;
               SharePlus.instance.share(
-                ShareParams(text: reportText, subject: 'Rapport OCR Étudiants'),
+                ShareParams(
+                  text: ocrReportText(result, withNames: withNames),
+                  subject: 'Rapport OCR Étudiants',
+                ),
               );
               Navigator.pop(ctx);
             },
@@ -652,7 +656,10 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
         content: Text(content),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context),
+            onPressed: () {
+              Navigator.pop(context);
+              PrivatePdfs.instance.delete(kIsWeb ? null : fileToShare.path);
+            },
             child: const Text('Fermer'),
           ),
           if (kIsWeb)
@@ -669,14 +676,20 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
             ElevatedButton.icon(
               icon: const Icon(Icons.share),
               label: const Text('Partager le PDF'),
-              onPressed: () {
-                SharePlus.instance.share(
-                  ShareParams(
-                    files: [fileToShare],
-                    text: 'Voici mon PDF généré !',
-                  ),
-                );
+              onPressed: () async {
                 Navigator.pop(context);
+                try {
+                  await SharePlus.instance.share(
+                    ShareParams(
+                      files: [fileToShare],
+                      text: 'Voici mon PDF généré !',
+                    ),
+                  );
+                } catch (_) {
+                  _showSnackBar('Partage indisponible sur cet appareil.');
+                } finally {
+                  await PrivatePdfs.instance.delete(fileToShare.path);
+                }
               },
             ),
         ],

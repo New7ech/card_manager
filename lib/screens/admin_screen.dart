@@ -6,6 +6,7 @@ import '../core/services/auth_service.dart';
 import '../core/services/org_paths.dart';
 import '../core/services/role_policy.dart';
 import 'admin_control_tab.dart';
+import 'admin_data_tab.dart';
 import 'admin_history_tab.dart';
 import 'admin_invitations_tab.dart';
 import 'admin_reports_tab.dart';
@@ -202,7 +203,9 @@ class _AdminScreenState extends State<AdminScreen> {
       builder: (ctx) => AlertDialog(
         title: const Text('Confirmer la suppression'),
         content: Text(
-          "Voulez-vous vraiment supprimer l'utilisateur '${user.username}' ?",
+          "Supprimer l'utilisateur '${user.username}' ? Son email est efface "
+          'et sa fiche expire avec les journaux. Son nom reste sur les '
+          "impressions deja tracees jusqu'a leur echeance.",
         ),
         actions: [
           TextButton(
@@ -286,7 +289,7 @@ class _AdminScreenState extends State<AdminScreen> {
     final primary = Theme.of(context).colorScheme.primary;
 
     return DefaultTabController(
-      length: 7,
+      length: 8,
       child: Scaffold(
         appBar: AppBar(
           title: const Text('Panneau d\'Administration'),
@@ -303,6 +306,7 @@ class _AdminScreenState extends State<AdminScreen> {
               Tab(icon: Icon(Icons.person_add_alt), text: 'Invitations'),
               Tab(icon: Icon(Icons.rule), text: 'Controle'),
               Tab(icon: Icon(Icons.manage_search), text: 'Historique'),
+              Tab(icon: Icon(Icons.folder_shared), text: 'Donnees'),
               Tab(icon: Icon(Icons.outgoing_mail), text: 'Rapports'),
               Tab(icon: Icon(Icons.history), text: 'Journal'),
             ],
@@ -317,6 +321,7 @@ class _AdminScreenState extends State<AdminScreen> {
               const AdminInvitationsTab(),
               const AdminControlTab(),
               const AdminHistoryTab(),
+              const AdminDataTab(),
               const AdminReportsTab(),
               _buildLogsTab(),
             ],

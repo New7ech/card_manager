@@ -3,17 +3,22 @@
 //   node outils/comptes_fictifs.mjs
 //   flutter run -d chrome -t outils/parcours_organisations.dart
 // Chaque lancement crée une organisation fictive différente.
+import 'dart:convert';
+
 import 'package:card_manager/core/services/admin_actions.dart';
 import 'package:card_manager/core/services/app_environment.dart';
 import 'package:card_manager/core/services/auth_service.dart';
 import 'package:card_manager/core/services/batch_service.dart';
 import 'package:card_manager/core/services/batch_state.dart';
 import 'package:card_manager/core/services/org_paths.dart';
+import 'package:card_manager/core/services/organisation_export.dart';
 import 'package:card_manager/core/services/organisation_service.dart';
 import 'package:card_manager/core/services/print_history_service.dart';
+import 'package:card_manager/core/services/retention.dart';
 import 'package:card_manager/core/services/role_policy.dart';
 import 'package:card_manager/core/services/student_batch.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:crypto/crypto.dart';
 import 'package:firebase_auth/firebase_auth.dart' show FirebaseAuth;
 import 'package:flutter/material.dart';
 
@@ -338,6 +343,99 @@ Future<void> _run() async {
         .where('action', isEqualTo: 'Reinitialisation Stats')
         .get();
     return logs.docs.single.data()['refId'] == operatorUid;
+  });
+  await _step(
+    'admin : regle les durees, appliquees au journal suivant',
+    () async {
+      final org = OrgPaths.current;
+      await AdminActions.setRetention(
+        const RetentionPeriods(journalDays: 180, cardDays: 730),
+      );
+      await AdminActions.logExport();
+      final log =
+          (await org.activityFeed
+                  .where('action', isEqualTo: 'Export Donnees')
+                  .get())
+              .docs
+              .single;
+      final end = (log.data()['expireAt'] as Timestamp).toDate();
+      return end.difference(DateTime.now()).inDays >= 179;
+    },
+  );
+  await _step('admin : exporte toute l\'organisation', () async {
+    final bytes = await OrganisationExport.run();
+    final data = json.decode(utf8.decode(bytes)) as Map<String, dynamic>;
+    final invitations = data['invitations'] as List;
+    return (data['cards'] as List).length == 8 &&
+        (data['members'] as List).length == 2 &&
+        (data['student_images'] as List).length == 1 &&
+        (data['print_events'] as List).length == 10 &&
+        invitations.every((i) => '${i['id']}'.endsWith('********')) &&
+        (data['cards'] as List).every((c) => c['expireAt'] is String);
+  });
+  await _step(
+    'admin : efface l\'historique d\'une carte, avec trace',
+    () async {
+      final org = OrgPaths.current;
+      const cardKey = 'matricule_ETU-0003';
+      await AdminActions.eraseCard(cardKey, 'Demande ecrite');
+      final hash = sha256.convert(utf8.encode(cardKey)).toString();
+      final log = await org.activityFeed.where('refId', isEqualTo: hash).get();
+      final draft = await _draft(['ETU-0003']);
+      return !(await org.cards.doc(cardKey).get()).exists &&
+          !'${log.docs.single.data()}'.contains('ETU-0003') &&
+          draft.canProceed;
+    },
+  );
+  await _step('admin : ne peut pas supprimer son propre compte', () async {
+    return !(await _auth.deleteMyAccount(_password)).success;
+  });
+  late String leaverCode;
+  await _step('admin : invite une personne qui partira', () async {
+    leaverCode = (await OrganisationService.instance.invite(
+      AppRole.user,
+    )).toString();
+    return true;
+  });
+  await _auth.logout();
+  await _step(
+    'membre : arrive avec un email puis supprime son compte',
+    () async {
+      final email = 'depart-$suffix@exemple.test';
+      final r = await _auth.joinWithNewAccount(
+        invitation: leaverCode,
+        username: 'depart',
+        password: _password,
+        email: email,
+      );
+      if (!r.success) throw StateError(r.message);
+      await _auth.openSession(orgId);
+      final wrong = await _auth.deleteMyAccount('Mauvais-1');
+      final right = await _auth.deleteMyAccount(_password);
+      final again = await _auth.login(
+        identifier: email,
+        orgId: '',
+        password: _password,
+      );
+      return !wrong.success &&
+          right.message == 'Compte supprime.' &&
+          !again.success &&
+          FirebaseAuth.instance.currentUser == null;
+    },
+  );
+  await _step('admin : fiche du depart sans email, avec date de fin', () async {
+    await _login(adminEmail, '', _password);
+    await _auth.openSession(orgId);
+    final member =
+        (await OrgPaths.current.members
+                .where('username', isEqualTo: 'depart')
+                .get())
+            .docs
+            .single
+            .data();
+    return member['status'] == 'deleted' &&
+        !member.containsKey('email') &&
+        member['expireAt'] is Timestamp;
   });
   await _step('admin : change le role puis bloque l\'operateur', () async {
     final r = await _auth.changeUserRole(

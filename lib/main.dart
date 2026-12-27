@@ -5,7 +5,9 @@ import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart' as firebase_auth;
 import 'core/services/app_environment.dart';
 import 'core/services/auth_service.dart';
+import 'core/services/firestore_cache.dart';
 import 'core/services/org_paths.dart';
+import 'core/services/private_pdfs.dart';
 import 'core/services/role_policy.dart';
 import 'core/services/telegram_service.dart';
 import 'screens/login_screen.dart';
@@ -22,6 +24,9 @@ void main() async {
     runApp(EnvironmentErrorApp(message: e.message));
     return;
   }
+
+  await FirestoreCache.finishPendingClear();
+  await PrivatePdfs.instance.sweep();
 
   // Le token Telegram ne doit plus jamais résider sur un appareil.
   await TelegramService.instance.purgeLegacyLocalConfig();
@@ -189,7 +194,9 @@ class _BlockWatcherState extends State<_BlockWatcher> {
   Future<void> _handleProfileSnapshot(
     DocumentSnapshot<Map<String, dynamic>> snapshot,
   ) async {
-    if (_isHandlingAccountClosure) return;
+    if (_isHandlingAccountClosure || AuthService.instance.isDeletingAccount) {
+      return;
+    }
 
     final status = snapshot.data()?['status']?.toString();
     if (snapshot.exists && status == 'active') {

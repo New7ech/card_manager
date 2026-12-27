@@ -18,6 +18,7 @@ import '../core/services/card_identifier.dart';
 import '../core/services/card_text_reader.dart';
 import '../core/services/database_service.dart';
 import '../core/services/file_service.dart';
+import '../core/services/private_pdfs.dart';
 import '../core/services/hash_service.dart';
 import '../core/services/pdf_service.dart';
 import '../core/services/print_history_service.dart';
@@ -213,6 +214,12 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
   void _persist() {
     final draft = _draft;
     if (draft == null) return;
+    // Lot terminé ou à refaire : le PDF (photos de cartes) ne sert plus.
+    if (_status.isTerminal || _status == BatchStatus.brouillon) {
+      final pdf = _pdfFile;
+      _pdfFile = null;
+      if (!kIsWeb) PrivatePdfs.instance.delete(pdf?.path);
+    }
     final Future<void> operation = _status.isTerminal
         ? _store.clear()
         : _store.save(
@@ -528,10 +535,8 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
           mimeType: 'application/pdf',
         );
       } else {
-        final dir = await getApplicationDocumentsDirectory();
-        final path = '${dir.path}/$fileName';
-        await File(path).writeAsBytes(bytes);
-        pdfFile = XFile(path);
+        final file = await PrivatePdfs.instance.write(fileName, bytes);
+        pdfFile = XFile(file.path);
       }
       final digest = sha256.convert(bytes).toString();
       await _batches.transition(

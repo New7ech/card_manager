@@ -68,6 +68,10 @@ lib/
 │   ├── admin_actions.dart       # AdminActions — chaque action admin et sa trace dans une même transaction
 │   ├── database_service.dart    # DatabaseService.instance — logs/stats JSON locaux, ActivityLog
 │   ├── telegram_service.dart    # TelegramService.instance — purge du token local des anciennes versions
+│   ├── retention.dart           # RetentionPeriods — durées de conservation et dates de fin
+│   ├── organisation_export.dart # OrganisationExport — export JSON complet
+│   ├── private_pdfs.dart        # PrivatePdfs — PDF privés et leur nettoyage
+│   ├── firestore_cache.dart     # FirestoreCache — effacement du cache à la déconnexion
 │   ├── hash_service.dart        # Déduplication d'images par hash
 │   ├── pdf_service.dart         # Génération des planches PDF (traçabilité du lot dans les propriétés du fichier)
 │   └── file_service.dart
@@ -85,13 +89,15 @@ lib/
 │   ├── admin_control_tab.dart   # Onglet admin « Contrôle » : réimpressions à approuver, sorties à vérifier
 │   ├── duplication_dialog.dart  # « Classer carte de visite » : copies et motif
 │   ├── admin_history_tab.dart   # Onglet admin « Historique » : impressions par carte / par opérateur
+│   ├── admin_data_tab.dart      # Onglet admin « Données » : durées, export
+│   ├── ocr_report.dart          # Rapport OCR, sans nom par défaut
 │   ├── admin_reports_tab.dart   # Onglet admin « Rapports » : rapports d'audit et finaux, lecture, partage
 │   ├── traceability_notice.dart # Mention de transparence (icône « Traçabilité » du menu)
 │   └── admin_screen.dart        # Panneau d'administration (TabBarView)
 └── main.dart           # Point d'entrée : init Firebase, routage via Firebase Auth et SessionGate,
                         # surveillance temps réel de orgs/{orgId}/members/{uid} (statut + rôle)
 firestore.rules         # Règles Firestore : SOURCE DE VÉRITÉ de toutes les garanties
-firestore.indexes.json  # Index composites (tableau de bord, historique par carte/opérateur, purge des cartes)
+firestore.indexes.json  # Index composites (tableau de bord, historique par carte/opérateur, dates d'effacement TTL)
 firestore_tests/        # Tests des règles sur l'émulateur (dev uniquement)
 ```
 
@@ -164,8 +170,9 @@ la migration vers le nouveau projet Firebase (lot 1G) n'est pas faite.
 - Super-admin (`platform_admins/{uid}`, ajouté hors de l'app) : crée et renomme les organisations,
   invite des admins ; aucun accès aux lots, cartes, journaux ou membres. Il pourrait toutefois
   s'inviter comme admin avec un autre compte : l'invitation et le membre restent alors visibles.
-- Le cache hors ligne de Firestore n'est pas vidé à la déconnexion : aucun écran ne montre les
-  données d'une autre organisation, mais elles restent sur le disque (à traiter au lot 1E).
+- Cache hors ligne de Firestore : effacé à la déconnexion (`FirestoreCache`). Android : tout de suite ;
+  ordinateur, ou effacement interrompu : au démarrage suivant, grâce au fichier `cache_a_effacer`.
+  Web : cache en mémoire seulement. Ne jamais se connecter sans attendre `FirestoreCache.ready`.
 - Tests : `suites/*.js` écrivent les chemins relatifs à une organisation (`layouts.js`) ; `orgs_isolation.test.js`
   est la matrice d'accès croisés avec sa contre-épreuve. **Toute nouvelle collection s'y ajoute.**
 - Limite Firestore (10 accès par opération, 20 par transaction) : `orgs_limits.test.js` garantit une
@@ -196,7 +203,7 @@ la migration vers le nouveau projet Firebase (lot 1G) n'est pas faite.
   matricule ou « empreinte XXXXXXXX ».
 - Historique central Firestore `cards/{type_valeurEncodée}` (ex. `matricule_ETU-0001`) :
   `idType`, `printCount`, `firstPrintedAt`, `lastPrintedAt`, `lastPrintedByUid`,
-  `lastPrintedByName`, `lastBatchId`, `hasOperator` (repère de purge). Aucun nom d'étudiant.
+  `lastPrintedByName`, `lastBatchId`, `hasOperator`, `expireAt` (date d'effacement). Aucun nom d'étudiant.
   Lecture par clé pour `user`/`admin`, listing admin seul. **Écriture uniquement dans la
   transaction de confirmation d'un lot** (règle `cardPrintOk`) ; aucune suppression.
 - Avant tout PDF, `PrintHistoryService.fetch` lit l'historique avec `Source.server` : hors ligne
@@ -257,7 +264,7 @@ donc la lecture d'un document inexistant (`resource == null`), qui ne révèle r
   (`approvals` / `refusals`). Une décision ne vaut que pour le motif lu. Le PDF est bloqué tant
   qu'une carte est en attente ou refusée ; l'opérateur peut la retirer et continuer.
 - Journaux (`print_events`, `export_events`, `duplication_events`, `activity_feed`, `reports`) et
-  lots en ajout seul : **aucune suppression, admin compris**.
+  lots en ajout seul : **aucune suppression depuis l'app, admin compris** (voir « Rétention »).
 - Traçabilité du PDF : « Lot <id> - date - opérateur » est enregistré dans les **propriétés** du
   fichier (titre/sujet), jamais imprimé sur la planche ; l'empreinte SHA-256 du PDF est enregistrée
   dans le lot (`pdfSha256`).
@@ -315,9 +322,10 @@ Côté Firestore (`activity_feed`, champ optionnel `refId`), les règles n'accep
 `'Impression'` (lot confirmé référencé, `count` = `cardCount` du lot), `'Duplication'`
 (`count` = copies de l'événement référencé), `'OCR'` (`user`/`admin`), et les actions d'administration
 `'Blocage'`, `'Deblocage'`, `'Suppression'`, `'Reinitialisation Stats'`, `'Modif Role'`,
-`'Option Approbation'`, `'Approbation Reimpression'`, `'Refus Reimpression'`, `'Verification Sortie'` (admin,
+`'Option Approbation'`, `'Duree Conservation'`, `'Export Donnees'`, `'Effacement Carte'`, `'Approbation Reimpression'`, `'Refus Reimpression'`, `'Verification Sortie'` (admin,
 `count == null`, via `AdminActions` : l'action porte `adminLogId` et les règles exigent la trace
-dans la même transaction, sinon l'action échoue). Horodatage serveur obligatoire ; ajout seul.
+dans la même transaction, sinon l'action échoue), et `'Depart'` (membre non admin qui supprime son
+compte). Horodatage serveur obligatoire ; ajout seul.
 
 Le tableau de bord admin **calcule** les impressions confirmées, réimpressions, top classeurs et
 copies à partir des lots confirmés et de `duplication_events` (requêtes bornées aux 4
@@ -326,7 +334,8 @@ plus qu'à l'OCR et aux anciens compteurs gelés (`stats.classement`, affiché �
 Un admin peut remettre a zero les champs `stats.*` d'un utilisateur ; cela ne supprime jamais
 l'historique.
 
-Le journal détaillé local reste une fenêtre glissante par appareil, limitée à 2000 entrées. Les
+Le journal détaillé local reste une fenêtre glissante par appareil, limitée à 2000 entrées et à
+120 jours (tri à l'ouverture). Les
 entrées créées avant l'ajout de `count` ont `count == null` et sont exclues des totaux agrégés.
 
 Actions connues : `'Connexion'`, `'Deconnexion'`, `'Echec Connexion'`, `'Blocage'`, `'Deblocage'`, `'Inscription'`,
@@ -351,20 +360,37 @@ dans `deja_imprimee`).
 - Contenu minimal : lot, opérateur (nom d'utilisateur), dates, statut, nombre de cartes,
   réimpressions (identifiant + motif), cartes retirées, motif d'annulation. Ni nom d'étudiant, ni
   photo, ni PDF ; les cartes inédites ne sont pas listées.
-- **Rétention suspendue** : la purge lancée par l'app d'un admin a été retirée, car elle permettait
-  d'effacer un journal. Les données s'accumulent jusqu'au lot 1E, qui doit définir une purge
-  indépendante des admins (et traiter aussi `export_events` et `student_images`).
+- **Rétention** : chaque document daté porte `expireAt`, **obligatoire à la création et figé** par les
+  règles. La purge est faite par Firestore (TTL, `fieldOverrides` de `firestore.indexes.json`), donc
+  sans admin, sans super-admin et sans code dans l'app. Elle **exige la formule Blaze** ; l'émulateur
+  ne l'exécute pas. Sans elle, rien n'est effacé automatiquement.
+- Durées par organisation (`RetentionPeriods`, onglet « Données ») : journaux 120 (défaut), 180, 365
+  ou 730 jours ; historique des cartes 365 (défaut), 730 ou 1095 jours, jamais moins que les journaux.
+  Listes à garder identiques dans `retention.dart` et `firestore.rules`. Un changement ne touche que
+  les nouveaux enregistrements. Ces durées sont des hypothèses à faire valider par un juriste.
+- **Effacer une carte retire sa protection contre la réimpression.** `AdminActions.eraseCard` : motif,
+  trace sans numéro (empreinte SHA-256 de la clé), refus si l'admin est le dernier opérateur. Les
+  journaux déjà écrits restent jusqu'à leur échéance.
+- Export complet : `OrganisationExport` (JSON, admin seul, trace écrite **avant** la lecture, codes
+  d'invitation masqués).
+- Départ d'un membre : « Mon compte » (sauf admin) ou suppression par un admin. L'email est retiré de la
+  fiche ; le nom reste réservé jusqu'à l'échéance. Après une suppression par un admin, le compte
+  Firebase Auth reste à retirer dans la console (pas de Cloud Functions).
+- PDF privés : dossier `pdf/` (`PrivatePdfs`), effacés quand le lot est confirmé ou annulé ; au
+  démarrage, seul le PDF du brouillon en cours est gardé. Android ne sauvegarde ni ne transfère
+  aucune donnée de l'app (`allowBackup`, `data_extraction_rules.xml`).
+- Rapport OCR : **sans nom par défaut** (`ocr_report.dart`) ; les noms exigent un choix explicite.
 - Transparence : mention accessible par l'icône « Traçabilité » du menu, jamais imposée pendant le
   travail (`traceability_notice.dart`).
 
 ## 🧭 Panneau admin (`AdminScreen`, `lib/screens/admin_screen.dart`)
 
-Onglets (7) : **Tableau de bord** (StreamBuilder Firestore sur `members`, les lots confirmés et
+Onglets (8) : **Tableau de bord** (StreamBuilder Firestore sur `members`, les lots confirmés et
 `duplication_events` pour les KPIs/top classeurs, et sur `activity_feed` pour l'activité récente),
 **Utilisateurs** (StreamBuilder Firestore sur `members`, blocage/déblocage, choix du rôle parmi
 `admin`/`imprimerie`/`user`, suppression logique via `status: 'deleted'`, remise a zero des
 compteurs `stats`), **Invitations** (créer, partager, annuler), **Contrôle** (approbation des réimpressions, sorties à vérifier), **Historique** (impressions par matricule ou par opérateur, lues
-sur le serveur), **Rapports** (rapports d'audit et finaux, lecture, partage), **Journal**
+sur le serveur ; effacement d'une carte), **Données** (durées de conservation, export), **Rapports** (rapports d'audit et finaux, lecture, partage), **Journal**
 (historique local par appareil, via `DatabaseService.logs`, non synchronisé Firestore).
 
 ## 🛠️ Commandes utiles

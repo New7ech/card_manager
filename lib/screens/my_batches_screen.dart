@@ -10,6 +10,7 @@ import '../core/services/batch_state.dart';
 import '../core/services/card_identifier.dart';
 import '../core/services/database_service.dart';
 import '../core/services/org_paths.dart';
+import '../core/services/private_pdfs.dart';
 import '../core/services/role_policy.dart';
 
 /// Lots de l'opérateur non terminés : permet de confirmer plus tard
@@ -106,6 +107,7 @@ class _MyBatchesScreenState extends State<MyBatchesScreen> {
             '${result.reprints} reimpression(s).',
         count: result.printed,
       );
+      await PrivatePdfs.instance.deleteForBatch(batchId);
       _showSnackBar('Impression confirmee : ${result.printed} carte(s).');
     });
 
@@ -133,14 +135,15 @@ class _MyBatchesScreenState extends State<MyBatchesScreen> {
       confirmLabel: 'Annuler le lot',
     );
     if (reason == null) return;
-    await _run(
-      () => BatchService.instance.transition(
+    await _run(() async {
+      await BatchService.instance.transition(
         batchId,
         status,
         BatchStatus.annule,
         reason: reason,
-      ),
-    );
+      );
+      await PrivatePdfs.instance.deleteForBatch(batchId);
+    });
   }
 
   @override

@@ -69,6 +69,14 @@ invite ensuite son équipe (panneau admin, onglet « Invitations »). Il n'y a p
 d'inscription libre. Le compte super-admin est désigné hors de l'application,
 par un document `platform_admins/{uid}`.
 
+## Données personnelles
+
+L'admin d'une organisation règle les durées de conservation, exporte toutes les
+données et efface l'historique d'une carte. L'effacement automatique à
+l'échéance exige la formule Blaze : voir `docs/MISE_A_JOUR_ET_TESTS.md`.
+
+## Parcours complet
+
 `outils/parcours_organisations.dart` rejoue tout le parcours sur l'émulateur :
 
 ```powershell

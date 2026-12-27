@@ -8,7 +8,7 @@ const { describe, test } = require('node:test');
 const assert = require('node:assert/strict');
 const firebase = require('firebase/compat/app');
 const { readRules, initialize, scopeTo } = require('./layouts');
-const { ST, key, newBatchId, batchDoc, newCards, confirmChunk, recordExport } = require('./lot_client');
+const { ST, key, newBatchId, batchDoc, newCards, confirmChunk, recordExport, JOURNAL_END, CARD_END } = require('./lot_client');
 
 const { Timestamp } = firebase.firestore;
 const RULES = readRules('firestore.rules');
@@ -124,6 +124,7 @@ const COLLECTIONS = {
     create: (uid) => [key('ETU-0888'), {
       idType: 'matricule', printCount: 1, firstPrintedAt: ST(), lastPrintedAt: ST(),
       lastPrintedByUid: uid ?? 'x', lastPrintedByName: nameOf(uid), lastBatchId: LOT, hasOperator: true,
+      expireAt: CARD_END(),
     }],
     update: {
       hasOperator: false,
@@ -138,7 +139,7 @@ const COLLECTIONS = {
     create: (uid) => [`${LOT}_${key('ETU-0001')}`, {
       batchId: LOT, cardKey: key('ETU-0001'), idType: 'matricule', value: 'ETU-0001', kind: 'print',
       reason: '', printIndex: 1, operatorUid: 'opA', operatorName: 'opa', confirmedByUid: uid ?? 'x',
-      createdAt: ST(),
+      createdAt: ST(), expireAt: JOURNAL_END(),
     }],
     update: { reason: 'modifie' },
     mine: 'operatorUid',
@@ -147,7 +148,7 @@ const COLLECTIONS = {
     existing: 'vieux',
     create: (uid) => ['nouveau', {
       operatorUid: uid ?? 'x', operatorName: nameOf(uid), copies: 2, createdAt: ST(),
-      fingerprint: 'AB'.repeat(16), reason: 'Commande client',
+      fingerprint: 'AB'.repeat(16), reason: 'Commande client', expireAt: JOURNAL_END(),
     }],
     update: { copies: 1 },
     mine: 'operatorUid',
@@ -156,14 +157,14 @@ const COLLECTIONS = {
     existing: 'vieux',
     create: (uid) => ['nouveau', {
       batchId: LOT, operatorUid: uid ?? 'x', operatorName: nameOf(uid), channel: 'partage',
-      cardCount: 1, pdfSha256: 'a'.repeat(64), createdAt: ST(),
+      cardCount: 1, pdfSha256: 'a'.repeat(64), createdAt: ST(), expireAt: JOURNAL_END(),
     }],
     update: { channel: 'copie' },
     mine: 'operatorUid',
   },
   student_images: {
     existing: '0'.repeat(32),
-    create: () => ['1'.repeat(32), { batchId: LOT, createdAt: ST() }],
+    create: () => ['1'.repeat(32), { batchId: LOT, createdAt: ST(), expireAt: CARD_END() }],
     update: { createdAt: ST() },
     mine: 'batchId',
   },
@@ -171,7 +172,7 @@ const COLLECTIONS = {
     existing: 'vieux',
     create: (uid) => [`${LOT}_final`, {
       batchId: LOT, kind: 'final', ownerUid: 'opA', ownerName: 'opa', createdByUid: uid ?? 'x',
-      createdAt: ST(), seenBy: [],
+      createdAt: ST(), seenBy: [], expireAt: JOURNAL_END(),
     }],
     update: (uid) => ({ seenBy: [uid ?? 'x'] }),
     mine: 'ownerUid',
@@ -180,6 +181,7 @@ const COLLECTIONS = {
     existing: 'vieux',
     create: (uid) => ['nouveau', {
       userId: uid ?? 'x', username: nameOf(uid), action: 'OCR', details: '', count: 1, timestamp: ST(),
+      expireAt: JOURNAL_END(),
     }],
     update: { count: 99 },
     mine: 'userId',

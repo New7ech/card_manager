@@ -178,6 +178,17 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 300));
     });
     await tester.pump();
+    // Poste chargé : attend la fin réelle des lectures de fichiers.
+    for (
+      var i = 0;
+      i < 100 && find.bySubtype<ProgressIndicator>().evaluate().isNotEmpty;
+      i++
+    ) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pump();
+    }
   }
 
   Future<void> tapAndSettle(WidgetTester tester, String label) async {

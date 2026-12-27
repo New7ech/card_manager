@@ -15,7 +15,10 @@ const String traceabilityNotice =
     "photo ni nom d'etudiant, est transmis aux administrateurs a chaque "
     'impression confirmee.\n\n'
     'Aucun membre de votre organisation, administrateurs compris, ne peut '
-    'effacer ces traces.';
+    "effacer ces journaux : ils sont supprimes automatiquement a la fin de la "
+    'duree choisie par votre organisation (onglet « Donnees » du panneau '
+    "admin). A la demande d'un etudiant, un administrateur peut effacer "
+    "l'historique de sa carte, avec un motif trace.";
 
 Future<void> showTraceabilityNotice(BuildContext context) {
   return showDialog<void>(

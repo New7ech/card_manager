@@ -60,6 +60,7 @@ async function publishFinal(uid, batchId) {
       createdByUid: uid,
       createdAt: ST(),
       seenBy: [],
+      expireAt: b.expireAt,
     });
     return true;
   });
@@ -316,7 +317,8 @@ describe('confirmation', () => {
 });
 
 describe('rapports internes', () => {
-  const finalReport = (uid, batchId, ownerUid = 'user1') => ({
+  const finalReport = async (uid, batchId, ownerUid = 'user1') => ({
+    expireAt: (await adminRead(`batches/${batchId}`)).expireAt,
     batchId,
     kind: 'final',
     ownerUid,
@@ -335,18 +337,18 @@ describe('rapports internes', () => {
 
   test('rapport final : une seule fois, par le proprietaire, lot termine', async () => {
     const id = await readyLot('user1', newCards('ETU-0600'));
-    await assertFails(db('user1').doc(`reports/${id}_final`).set(finalReport('user1', id)));
+    await assertFails(db('user1').doc(`reports/${id}_final`).set(await finalReport('user1', id)));
     await confirmAll('user1', id);
-    await assertFails(db('user2').doc(`reports/${id}_final`).set(finalReport('user2', id)));
-    await assertSucceeds(db('user1').doc(`reports/${id}_final`).set(finalReport('user1', id)));
+    await assertFails(db('user2').doc(`reports/${id}_final`).set(await finalReport('user2', id)));
+    await assertSucceeds(db('user1').doc(`reports/${id}_final`).set(await finalReport('user1', id)));
     // Deuxième envoi : aucun doublon possible.
-    await assertFails(db('user1').doc(`reports/${id}_final`).set(finalReport('user1', id)));
+    await assertFails(db('user1').doc(`reports/${id}_final`).set(await finalReport('user1', id)));
   });
 
   test('rapport d\'audit : impossible de le fabriquer hors confirmation', async () => {
     const id = await readyLot('user1', newCards('ETU-0601'));
     await assertFails(
-      db('user1').doc(`reports/${id}_audit`).set({ ...finalReport('user1', id), kind: 'audit' }),
+      db('user1').doc(`reports/${id}_audit`).set({ ...(await finalReport('user1', id)), kind: 'audit' }),
     );
   });
 
@@ -372,7 +374,7 @@ describe('rapports internes', () => {
     const id = await readyLot('user1', newCards('ETU-0603', 'ETU-0604'));
     const entry = (count) => ({
       userId: 'user1', username: 'amina_diallo', action: 'Impression',
-      details: 'Lot confirme', count, timestamp: ST(), refId: id,
+      details: 'Lot confirme', count, timestamp: ST(), refId: id, expireAt: lot.JOURNAL_END(),
     });
     await assertFails(db('user1').collection('activity_feed').add(entry(2)));
     await confirmAll('user1', id);
@@ -583,7 +585,8 @@ describe('duplications (cartes de visite)', () => {
   const FP = 'AB'.repeat(16);
   const event = (extra = {}, uid = 'imp1') => ({
     operatorUid: uid, operatorName: PROFILES[uid].username, copies: 12,
-    fingerprint: FP, reason: 'Commande client', createdAt: ST(), ...extra,
+    fingerprint: FP, reason: 'Commande client', createdAt: ST(),
+    expireAt: lot.JOURNAL_END(), ...extra,
   });
 
   test('imprimerie trace sa duplication ; user et valeurs invalides refuses', async () => {
@@ -595,6 +598,7 @@ describe('duplications (cartes de visite)', () => {
         tx.set(client.collection('activity_feed').doc(), {
           userId: 'imp1', username: 'fatou_ndiaye', action: 'Duplication',
           details: '12 copies', count: 12, timestamp: ST(), refId: ref.id,
+          expireAt: lot.JOURNAL_END(),
         });
       }),
     );
@@ -611,7 +615,10 @@ describe('duplications (cartes de visite)', () => {
   test("image deja connue comme carte d'etudiant : refusee, meme pour un admin", async () => {
     const id = newBatchId();
     await submitLot('user1', id, newCards('ETU-0800'));
-    await assertSucceeds(db('user1').doc(`student_images/${FP}`).set({ batchId: id, createdAt: ST() }));
+    const { cardsExpireAt } = await adminRead(`batches/${id}`);
+    const image = db('user1').doc(`student_images/${FP}`);
+    await assertFails(image.set({ batchId: id, createdAt: ST(), expireAt: lot.inDays(1) }));
+    await assertSucceeds(image.set({ batchId: id, createdAt: ST(), expireAt: cardsExpireAt }));
     await assertFails(db('imp1').collection('duplication_events').add(event()));
     await assertFails(db('admin1').collection('duplication_events').add(event({}, 'admin1')));
     await assertFails(db('admin1').doc(`student_images/${FP}`).delete());
@@ -629,10 +636,11 @@ describe('duplications (cartes de visite)', () => {
     const values = Array.from({ length: 200 }, (_, i) => `ETU-9${String(i).padStart(3, '0')}`);
     await assertSucceeds(client.runTransaction(async (tx) => {
       await tx.get(client.doc(`batches/${id}`));
-      tx.set(client.doc(`batches/${id}`), batchDoc('user1', newCards(...values)));
+      const doc = batchDoc('user1', newCards(...values));
+      tx.set(client.doc(`batches/${id}`), doc);
       values.forEach((_, i) => tx.set(
         client.doc(`student_images/${i.toString(16).toUpperCase().padStart(32, '0')}`),
-        { batchId: id, createdAt: ST() }));
+        { batchId: id, createdAt: ST(), expireAt: doc.cardsExpireAt }));
     }));
   });
 });

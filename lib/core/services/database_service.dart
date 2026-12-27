@@ -178,8 +178,11 @@ class DatabaseService {
         final content = await file.readAsString();
         final data = json.decode(content);
         if (data['logs'] != null) {
+          // Journal de l'appareil : même durée que les journaux par défaut.
+          final oldest = DateTime.now().subtract(const Duration(days: 120));
           _logs = (data['logs'] as List)
               .map((x) => ActivityLog.fromJson(x))
+              .where((log) => log.timestamp.isAfter(oldest))
               .toList();
         }
         if (data['stats'] is Map) {

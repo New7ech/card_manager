@@ -51,7 +51,8 @@ service cloud.firestore {
 
     function orgFieldsOk() {
       let d = request.resource.data;
-      return d.keys().hasOnly(['name', 'createdAt', 'updatedAt', 'reprintApproval', 'adminLogId'])
+      return d.keys().hasOnly(['name', 'createdAt', 'updatedAt', 'reprintApproval', 'adminLogId',
+                                'journalDays', 'cardDays'])
         && d.name is string && d.name.size() >= 1 && d.name.size() <= 120
         && d.updatedAt == request.time;
     }
@@ -90,6 +91,29 @@ service cloud.firestore {
           && log.refId == targetId;
       }
 
+      // ── Conservation ─────────────────────────────────────────────────────
+      // `expireAt` est fixé à la création et jamais modifiable : Firestore
+      // supprime le document après cette date (TTL, firestore.indexes.json),
+      // sans qu'aucun compte n'ait à le lire ni à l'effacer. Réduire la durée
+      // n'avance donc jamais la fin d'une trace déjà écrite.
+      function orgData() { return get(/databases/$(database)/documents/orgs/$(orgId)).data; }
+
+      // Deux jours de tolérance pour l'horloge de l'appareil.
+      function expiryOk(t, days) {
+        return t is timestamp
+          && t > request.time + duration.value(days - 2, 'd')
+          && t < request.time + duration.value(days + 2, 'd');
+      }
+      function journalExpiryOk(t) { return expiryOk(t, orgData().get('journalDays', 120)); }
+      function cardExpiryOk(t) { return expiryOk(t, orgData().get('cardDays', 365)); }
+
+      function retentionOk() {
+        let d = request.resource.data;
+        return d.journalDays in [120, 180, 365, 730]
+          && d.cardDays in [365, 730, 1095]
+          && d.cardDays >= d.journalDays;
+      }
+
       // Motif lisible : 3 à 200 caractères, espaces non comptés aux extrémités.
       function noteOk(note) {
         return note is string && note.trim().size() >= 3 && note.size() <= 200;
@@ -103,13 +127,17 @@ service cloud.firestore {
         && orgFieldsOk()
         && request.resource.data.keys().hasOnly(['name', 'createdAt', 'updatedAt'])
         && request.resource.data.createdAt == request.time;
-      // Le super-admin renomme ; un admin règle l'approbation des réimpressions.
+      // Le super-admin renomme ; un admin règle l'approbation et la conservation.
       allow update: if orgFieldsOk()
         && ((isPlatformAdmin() && orgChanged().hasOnly(['name', 'updatedAt']))
             || (isAdmin()
                 && orgChanged().hasOnly(['reprintApproval', 'updatedAt', 'adminLogId'])
                 && request.resource.data.reprintApproval is bool
-                && adminLogOk(request.resource.data.adminLogId, 'Option Approbation', orgId)));
+                && adminLogOk(request.resource.data.adminLogId, 'Option Approbation', orgId))
+            || (isAdmin()
+                && orgChanged().hasOnly(['journalDays', 'cardDays', 'updatedAt', 'adminLogId'])
+                && retentionOk()
+                && adminLogOk(request.resource.data.adminLogId, 'Duree Conservation', orgId)));
 
       // ── members/{uid} ────────────────────────────────────────────────────
 
@@ -157,7 +185,7 @@ service cloud.firestore {
 
       function isOwnerProfileUpdate(userId) {
         let changed = request.resource.data.diff(resource.data).affectedKeys();
-        return isOwner(userId) && (
+        return isOwner(userId) && resource.data.status != 'deleted' && (
           changed.hasOnly(['email', 'provider', 'lastLoginAt', 'updatedAt'])
           || (isActive()
               && changed.hasOnly(['email', 'provider', 'lastLoginAt', 'updatedAt', 'stats'])
@@ -177,6 +205,26 @@ service cloud.firestore {
                == resource.data.get('stats', {}).get('lastActivityAt', null);
       }
 
+      // Compte supprimé : email effacé et fiche à durée limitée. Dans les
+      // autres cas, l'email n'est pas touché et la fiche n'expire pas.
+      function memberErasureOk(after, changed) {
+        return after.status == 'deleted'
+          ? after.get('email', null) == null && journalExpiryOk(after.expireAt)
+          : !changed.hasAny(['email']) && !('expireAt' in after);
+      }
+
+      // « Supprimer mon compte ». Un admin doit d'abord être rétrogradé par
+      // un autre admin : l'organisation garde toujours un administrateur.
+      function selfDeletionOk(userId) {
+        let after = request.resource.data;
+        let changed = after.diff(resource.data).affectedKeys();
+        return isOwner(userId) && isActive() && myRole() != 'admin'
+          && changed.hasOnly(['status', 'updatedAt', 'adminLogId', 'email', 'expireAt'])
+          && after.status == 'deleted'
+          && memberErasureOk(after, changed)
+          && adminLogOk(after.adminLogId, 'Depart', userId);
+      }
+
       // Un admin actif agit sur le statut, le rôle ou les compteurs d'un AUTRE
       // compte (jamais le sien : il reste donc toujours au moins un admin).
       // Une seule chose à la fois, avec sa trace dans activity_feed.
@@ -185,8 +233,9 @@ service cloud.firestore {
         let changed = after.diff(resource.data).affectedKeys();
         return isAdmin()
           && request.auth.uid != userId
-          && ((changed.hasOnly(['status', 'updatedAt', 'adminLogId'])
+          && ((changed.hasOnly(['status', 'updatedAt', 'adminLogId', 'email', 'expireAt'])
                 && after.status in ['active', 'blocked', 'deleted']
+                && memberErasureOk(after, changed)
                 && adminLogOk(after.adminLogId,
                      {'active': 'Deblocage', 'blocked': 'Blocage', 'deleted': 'Suppression'}[after.status],
                      userId))
@@ -204,8 +253,9 @@ service cloud.firestore {
         allow get: if isOwner(userId) || isAdmin();
         allow list: if isAdmin();
         allow create: if isOwner(userId) && joinOk(userId);
-        allow update: if isOwnerProfileUpdate(userId) || isAdminUpdate(userId);
-        // Suppression logique uniquement (status: 'deleted').
+        allow update: if isOwnerProfileUpdate(userId) || isAdminUpdate(userId)
+          || selfDeletionOk(userId);
+        // Suppression logique (status: 'deleted'), puis TTL sur expireAt.
         allow delete: if false;
       }
 
@@ -447,7 +497,12 @@ service cloud.firestore {
                'ownerUid', 'ownerName', 'status', 'items', 'itemKeys', 'reasons',
                'cardCount', 'reprintCount', 'removedCount', 'confirmedKeys',
                'confirmedCount', 'createdAt', 'updatedAt', 'mismatchCount', 'exportCount',
-               'exportedKeys', 'exportedSha256', 'toReview', 'lateReasons', 'approvals', 'refusals'])
+               'exportedKeys', 'exportedSha256', 'toReview', 'lateReasons', 'approvals', 'refusals',
+               'expireAt', 'cardsExpireAt'])
+          // Dates de fin du lot et de ses journaux, puis de ses cartes :
+          // recopiées par chaque document lié (aucun accès de plus).
+          && journalExpiryOk(request.resource.data.expireAt)
+          && cardExpiryOk(request.resource.data.cardsExpireAt)
           && request.resource.data.ownerUid == request.auth.uid
           && request.resource.data.ownerName == myMember().get('username', '')
           && request.resource.data.status == 'controle'
@@ -479,7 +534,7 @@ service cloud.firestore {
                             request.resource.data.diff(resource.data).affectedKeys())
               || reviewOk(batchId, resource.data, request.resource.data,
                           request.resource.data.diff(resource.data).affectedKeys()));
-        // Aucun effacement par un client : la rétention relève du lot 1E.
+        // Aucun effacement par un client : seul le TTL supprime.
         allow delete: if false;
       }
 
@@ -505,7 +560,8 @@ service cloud.firestore {
         return newlyConfirmed(batchId, cardKey)
           && d.keys().hasOnly(['idType', 'printCount', 'firstPrintedAt', 'lastPrintedAt',
                                'lastPrintedByUid', 'lastPrintedByName', 'lastBatchId',
-                               'hasOperator'])
+                               'hasOperator', 'expireAt'])
+          && d.expireAt == b.cardsExpireAt
           && d.printCount == before + 1
           && d.lastPrintedAt == request.time
           && d.lastPrintedByUid == b.ownerUid
@@ -522,6 +578,13 @@ service cloud.firestore {
                   && ev.reason.size() > 0);
       }
 
+      function cardErasureLogged(keyHash, lastBatchId) {
+        let logId = 'effacement_' + lastBatchId + '_' + keyHash;
+        return !exists(/databases/$(database)/documents/orgs/$(orgId)/activity_feed/$(logId))
+          && adminLogOk(logId, 'Effacement Carte', keyHash)
+          && noteOk(getAfter(/databases/$(database)/documents/orgs/$(orgId)/activity_feed/$(logId)).data.details);
+      }
+
       match /cards/{cardKey} {
         // Lecture d'une carte connue (l'opérateur a l'identifiant sous les
         // yeux) ; pas de listing pour les non-admins.
@@ -529,7 +592,12 @@ service cloud.firestore {
         allow list: if isAdmin();
         allow create: if cardPrintOk(cardKey);
         allow update: if cardPrintOk(cardKey);
-        allow delete: if false;
+        // Demande d'effacement d'une personne : un admin autre que le dernier
+        // opérateur, avec une trace qui ne contient que l'empreinte de la clé.
+        allow delete: if isAdmin()
+          && resource.data.get('lastPrintedByUid', '') != request.auth.uid
+          && cardErasureLogged(hashing.sha256(cardKey).toHexString().lower(),
+                               resource.data.get('lastBatchId', 'inconnu'));
       }
 
       // ── Journal d'impression : print_events/{batchId}_{cardKey} ──────────
@@ -542,7 +610,8 @@ service cloud.firestore {
         allow create: if eventId == request.resource.data.batchId + '_' + request.resource.data.cardKey
           && request.resource.data.keys().hasOnly([
                'batchId', 'cardKey', 'idType', 'value', 'kind', 'reason', 'printIndex',
-               'operatorUid', 'operatorName', 'confirmedByUid', 'createdAt'])
+               'operatorUid', 'operatorName', 'confirmedByUid', 'createdAt', 'expireAt'])
+          && request.resource.data.expireAt == batchAfter(request.resource.data.batchId).expireAt
           && newlyConfirmed(request.resource.data.batchId, request.resource.data.cardKey)
           && request.resource.data.operatorUid == batchAfter(request.resource.data.batchId).ownerUid
           && request.resource.data.operatorName == batchAfter(request.resource.data.batchId).ownerName
@@ -561,7 +630,8 @@ service cloud.firestore {
           || (isActive() && resource.data.operatorUid == request.auth.uid);
         allow create: if canClasserEtudiant()
           && request.resource.data.keys().hasOnly(['batchId', 'operatorUid', 'operatorName',
-               'channel', 'cardCount', 'pdfSha256', 'createdAt'])
+               'channel', 'cardCount', 'pdfSha256', 'createdAt', 'expireAt'])
+          && request.resource.data.expireAt == batchAfter(request.resource.data.batchId).expireAt
           && request.resource.data.operatorUid == request.auth.uid
           && request.resource.data.operatorName == myMember().get('username', '')
           && request.resource.data.channel in ['enregistrement', 'partage', 'copie']
@@ -578,9 +648,11 @@ service cloud.firestore {
 
       match /student_images/{fingerprint} {
         allow get: if canClasserVisite();
+        allow list: if isAdmin(); // Export des données de l'organisation.
         allow create, update: if canClasserEtudiant()
           && fingerprint.matches('^[0-9A-F]{32}$')
-          && request.resource.data.keys().hasOnly(['batchId', 'createdAt'])
+          && request.resource.data.keys().hasOnly(['batchId', 'createdAt', 'expireAt'])
+          && request.resource.data.expireAt == batchAfter(request.resource.data.batchId).cardsExpireAt
           && request.resource.data.createdAt == request.time
           && batchAfter(request.resource.data.batchId).ownerUid == request.auth.uid;
         allow delete: if false;
@@ -598,7 +670,8 @@ service cloud.firestore {
           || (isActive() && resource.data.operatorUid == request.auth.uid);
         allow create: if canClasserVisite()
           && request.resource.data.keys().hasOnly(['operatorUid', 'operatorName', 'copies', 'fingerprint',
-                                                   'reason', 'createdAt'])
+                                                   'reason', 'createdAt', 'expireAt'])
+          && journalExpiryOk(request.resource.data.expireAt)
           && request.resource.data.operatorUid == request.auth.uid
           && request.resource.data.operatorName == myMember().get('username', '')
           && request.resource.data.copies is int
@@ -623,7 +696,8 @@ service cloud.firestore {
         allow list: if isAdmin()
           || (isActive() && resource.data.ownerUid == request.auth.uid);
         allow create: if request.resource.data.keys().hasOnly([
-               'batchId', 'kind', 'ownerUid', 'ownerName', 'createdByUid', 'createdAt', 'seenBy'])
+               'batchId', 'kind', 'ownerUid', 'ownerName', 'createdByUid', 'createdAt', 'seenBy', 'expireAt'])
+          && request.resource.data.expireAt == batchAfter(request.resource.data.batchId).expireAt
           && request.resource.data.kind in ['audit', 'final']
           && reportId == request.resource.data.batchId + '_' + request.resource.data.kind
           && request.resource.data.ownerUid == batchAfter(request.resource.data.batchId).ownerUid
@@ -650,8 +724,10 @@ service cloud.firestore {
         return (action == 'OCR' && canScannerPdf() && count is int && count >= 0)
           || (action in ['Blocage', 'Deblocage', 'Suppression', 'Reinitialisation Stats', 'Modif Role',
                          'Option Approbation', 'Approbation Reimpression', 'Refus Reimpression',
-                         'Verification Sortie']
+                         'Verification Sortie', 'Duree Conservation', 'Export Donnees',
+                         'Effacement Carte']
               && isAdmin() && count == null)
+          || (action == 'Depart' && refId == request.auth.uid && count == null)
           || (action == 'Duplication' && canClasserVisite() && refId is string
               && getAfter(/databases/$(database)/documents/orgs/$(orgId)/duplication_events/$(refId)).data.copies == count
               && getAfter(/databases/$(database)/documents/orgs/$(orgId)/duplication_events/$(refId)).data.operatorUid == request.auth.uid)
@@ -664,7 +740,8 @@ service cloud.firestore {
       match /activity_feed/{docId} {
         allow create: if isActive()
           && request.resource.data.keys().hasOnly(
-               ['userId', 'username', 'action', 'details', 'count', 'timestamp', 'refId'])
+               ['userId', 'username', 'action', 'details', 'count', 'timestamp', 'refId', 'expireAt'])
+          && journalExpiryOk(request.resource.data.expireAt)
           && request.resource.data.userId == request.auth.uid
           && request.resource.data.username == myMember().get('username', '')
           && request.resource.data.timestamp == request.time

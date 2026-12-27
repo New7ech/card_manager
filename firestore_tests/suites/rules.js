@@ -7,7 +7,7 @@ const { describe, test, before, after, beforeEach } = require('node:test');
 const { assertFails, assertSucceeds } = require('@firebase/rules-unit-testing');
 const firebase = require('firebase/compat/app');
 require('firebase/compat/firestore');
-const { adminAction } = require('../lot_client');
+const { adminAction, JOURNAL_END } = require('../lot_client');
 
 const { FieldValue, Timestamp } = firebase.firestore;
 
@@ -44,6 +44,7 @@ after(async () => {
 beforeEach(async () => {
   await env.clearFirestore();
   await env.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().doc('orgs/org-a').set({ name: 'A' });
     const fs = layout.scope(ctx.firestore());
     for (const [uid, profile] of Object.entries(PROFILES)) {
       await fs.doc(`users/${uid}`).set({
@@ -247,6 +248,7 @@ describe('activity_feed', () => {
     details: 'Test',
     count,
     timestamp: FieldValue.serverTimestamp(),
+    expireAt: JOURNAL_END(),
     ...extra,
   });
 

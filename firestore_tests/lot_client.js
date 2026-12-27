@@ -3,6 +3,10 @@ const firebase = require('firebase/compat/app');
 require('firebase/compat/firestore');
 
 const ST = () => firebase.firestore.FieldValue.serverTimestamp();
+const inDays = (n) => firebase.firestore.Timestamp.fromMillis(Date.now() + n * 24 * 3600 * 1000);
+// Durées par défaut des règles : journaux 120 jours, cartes 365 jours.
+const JOURNAL_END = () => inDays(120);
+const CARD_END = () => inDays(365);
 const key = (value) => `matricule_${encodeURIComponent(value)}`;
 
 let counter = 0;
@@ -43,6 +47,8 @@ function batchDoc(uid, ownerName, items) {
     lateReasons: false,
     approvals: {},
     refusals: {},
+    expireAt: JOURNAL_END(),
+    cardsExpireAt: CARD_END(),
     createdAt: ST(),
     updatedAt: ST(),
   };
@@ -81,6 +87,7 @@ async function confirmChunk(client, actorUid, batchId, options = {}) {
           lastPrintedByName: b.ownerName,
           lastBatchId: batchId,
           hasOperator: true,
+          expireAt: b.cardsExpireAt,
         });
       }
       if (!skipEvent) {
@@ -96,6 +103,7 @@ async function confirmChunk(client, actorUid, batchId, options = {}) {
           operatorName: b.ownerName,
           confirmedByUid: actorUid,
           createdAt: ST(),
+          expireAt: b.expireAt,
         });
       }
     });
@@ -120,6 +128,7 @@ async function confirmChunk(client, actorUid, batchId, options = {}) {
           createdByUid: actorUid,
           createdAt: ST(),
           seenBy: [],
+          expireAt: b.expireAt,
         });
       }
     }
@@ -138,7 +147,8 @@ async function recordExport(client, uid, batchId, options = {}) {
     if (!skipEvent) {
       tx.set(event, {
         batchId, operatorUid: uid, operatorName: b.ownerName, channel,
-        cardCount: b.cardCount, pdfSha256: b.pdfSha256, createdAt: ST(), ...eventPatch,
+        cardCount: b.cardCount, pdfSha256: b.pdfSha256, createdAt: ST(),
+        expireAt: b.expireAt, ...eventPatch,
       });
     }
     tx.update(ref, {
@@ -160,9 +170,10 @@ async function adminAction(client, uid, username, path, action, refId, data, log
   const write = client.batch();
   write.update(client.doc(path), { ...data, updatedAt: ST(), adminLogId: log.id });
   write.set(log, {
-    userId: uid, username, action, details: 'Test', count: null, timestamp: ST(), refId, ...logPatch,
+    userId: uid, username, action, details: 'Test', count: null, timestamp: ST(), refId,
+    expireAt: JOURNAL_END(), ...logPatch,
   });
   return write.commit();
 }
 
-module.exports = { recordExport, adminAction, ST, key, newBatchId, batchDoc, newCards, confirmChunk };
+module.exports = { inDays, JOURNAL_END, CARD_END, recordExport, adminAction, ST, key, newBatchId, batchDoc, newCards, confirmChunk };
