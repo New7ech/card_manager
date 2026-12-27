@@ -49,10 +49,15 @@ service cloud.firestore {
 
     // ── orgs/{orgId} ─────────────────────────────────────────────────────
 
+    // Coût borné : aucune liste ne lit plus de 500 documents à la fois.
+    // Une requête sans limite est refusée.
+    function bounded() { return request.query.limit <= 500; }
+
     function orgFieldsOk() {
       let d = request.resource.data;
       return d.keys().hasOnly(['name', 'createdAt', 'updatedAt', 'reprintApproval', 'adminLogId',
-                                'journalDays', 'cardDays'])
+                                'journalDays', 'cardDays', 'plan', 'quotaCards', 'quotaMode',
+                                'quotaId', 'offerEndsAt', 'suspended', 'offerEventId'])
         && d.name is string && d.name.size() >= 1 && d.name.size() <= 120
         && d.updatedAt == request.time;
     }
@@ -114,22 +119,70 @@ service cloud.firestore {
           && d.cardDays >= d.journalDays;
       }
 
+      // ── Offre, quota et suspension ───────────────────────────────────────
+      // Réglés par le super-admin seul. Miroir de lib/core/services/offer.dart.
+
+      function offerOk() {
+        let d = request.resource.data;
+        let e = getAfter(/databases/$(database)/documents/orgs/$(orgId)/offer_events/$(d.offerEventId)).data;
+        return d.plan in ['decouverte', 'pack', 'atelier', 'etablissement']
+          && d.quotaCards is int && d.quotaCards >= 1 && d.quotaCards <= 1000000
+          && d.quotaMode in ['mois', 'total']
+          && d.quotaId.matches('^offre-[0-9]{12}$')
+          && d.offerEndsAt is timestamp
+          && d.suspended is bool
+          && e.createdAt == request.time;
+      }
+
+      // Compteur du mois (UTC), ou de toute la durée de l'offre.
+      function monthId(t) { return 'mois-' + string(t.year()) + '-' + string(t.month()); }
+
+      // Deux jours de tolérance pour l'horloge de l'appareil : un lot déjà
+      // commencé ne doit pas être bloqué au changement de mois.
+      function usageIdOk(id) {
+        let o = orgData();
+        return o.quotaMode == 'total'
+          ? id == o.quotaId
+          : id in [monthId(request.time),
+                   monthId(request.time - duration.value(2, 'd')),
+                   monthId(request.time + duration.value(2, 'd'))];
+      }
+
+      // Sans offre enregistrée, ces champs manquent et l'accès est refusé.
+      function serviceOpen() {
+        let o = orgData();
+        return o.suspended == false && o.offerEndsAt > request.time;
+      }
+
+      function quotaLeft() {
+        let o = orgData();
+        let id = o.quotaMode == 'total' ? o.quotaId : monthId(request.time);
+        let path = /databases/$(database)/documents/orgs/$(orgId)/usage/$(id);
+        return !exists(path) || get(path).data.exported < o.quotaCards;
+      }
+
       // Motif lisible : 3 à 200 caractères, espaces non comptés aux extrémités.
       function noteOk(note) {
         return note is string && note.trim().size() >= 3 && note.size() <= 200;
       }
 
       allow get: if isActive() || isPlatformAdmin();
-      allow list: if isPlatformAdmin();
+      allow list: if isPlatformAdmin() && bounded();
       // L'identifiant sert aussi dans l'adresse technique des opérateurs.
       allow create: if isPlatformAdmin()
         && orgId.matches('^[a-z0-9][a-z0-9-]{1,28}[a-z0-9]$')
         && orgFieldsOk()
-        && request.resource.data.keys().hasOnly(['name', 'createdAt', 'updatedAt'])
+        && request.resource.data.keys().hasOnly(['name', 'createdAt', 'updatedAt', 'plan',
+             'quotaCards', 'quotaMode', 'quotaId', 'offerEndsAt', 'suspended', 'offerEventId'])
+        && offerOk()
         && request.resource.data.createdAt == request.time;
-      // Le super-admin renomme ; un admin règle l'approbation et la conservation.
+      // Le super-admin renomme et règle l'offre ; un admin règle l'approbation et la conservation.
       allow update: if orgFieldsOk()
         && ((isPlatformAdmin() && orgChanged().hasOnly(['name', 'updatedAt']))
+            || (isPlatformAdmin()
+                && orgChanged().hasOnly(['plan', 'quotaCards', 'quotaMode', 'quotaId', 'offerEndsAt',
+                                         'suspended', 'offerEventId', 'updatedAt'])
+                && offerOk())
             || (isAdmin()
                 && orgChanged().hasOnly(['reprintApproval', 'updatedAt', 'adminLogId'])
                 && request.resource.data.reprintApproval is bool
@@ -138,6 +191,55 @@ service cloud.firestore {
                 && orgChanged().hasOnly(['journalDays', 'cardDays', 'updatedAt', 'adminLogId'])
                 && retentionOk()
                 && adminLogOk(request.resource.data.adminLogId, 'Duree Conservation', orgId)));
+
+      // Trace de chaque réglage d'offre, écrite avec lui. Aucune donnée
+      // personnelle d'un client.
+      match /offer_events/{eventId} {
+        allow get: if isAdmin() || isPlatformAdmin();
+        allow list: if (isAdmin() || isPlatformAdmin()) && bounded();
+        allow create: if isPlatformAdmin()
+          && request.resource.data.keys().hasOnly(['plan', 'quotaCards', 'quotaMode', 'quotaId',
+               'offerEndsAt', 'suspended', 'byUid', 'createdAt'])
+          && request.resource.data.byUid == request.auth.uid
+          && request.resource.data.createdAt == request.time
+          && offerEventMatches(eventId, request.resource.data,
+               getAfter(/databases/$(database)/documents/orgs/$(orgId)).data);
+        allow update, delete: if false;
+      }
+
+      function offerEventMatches(eventId, d, o) {
+        return o.offerEventId == eventId && o.plan == d.plan && o.quotaCards == d.quotaCards
+          && o.quotaMode == d.quotaMode && o.quotaId == d.quotaId
+          && o.offerEndsAt == d.offerEndsAt && o.suspended == d.suspended;
+      }
+
+      // Cartes sorties en PDF, comptées une fois par lot : usage/{période}.
+      // Le compteur n'avance qu'avec une sortie de lot, du nombre exact de
+      // cartes nouvelles (voir exportOk).
+      match /usage/{usageId} {
+        allow get: if isActive() || isPlatformAdmin();
+        allow list: if (isAdmin() || isPlatformAdmin()) && bounded();
+        allow create, update: if canClasserEtudiant()
+          && usageIdOk(usageId)
+          && request.resource.data.keys().hasOnly(['exported', 'lastBatchId', 'lastExportId', 'updatedAt'])
+          && request.resource.data.updatedAt == request.time
+          && usageStepOk(request.resource.data,
+                         resource == null ? 0 : resource.data.exported,
+                         batchBefore(request.resource.data.lastBatchId),
+                         batchAfter(request.resource.data.lastBatchId));
+        allow delete: if false;
+      }
+
+      function usageStepOk(d, exportedBefore, before, after) {
+        return after.lastExportId == d.lastExportId
+          && after.lastExportedAt == request.time
+          && newlyExported(before, after) > 0
+          && d.exported == exportedBefore + newlyExported(before, after);
+      }
+
+      function newlyExported(before, after) {
+        return after.exportedKeys.toSet().size() - before.exportedKeys.toSet().size();
+      }
 
       // ── members/{uid} ────────────────────────────────────────────────────
 
@@ -251,7 +353,7 @@ service cloud.firestore {
         // Le titulaire lit toujours sa fiche (même bloqué) pour que l'app
         // détecte le blocage et le changement de rôle en temps réel.
         allow get: if isOwner(userId) || isAdmin();
-        allow list: if isAdmin();
+        allow list: if isAdmin() && bounded();
         allow create: if isOwner(userId) && joinOk(userId);
         allow update: if isOwnerProfileUpdate(userId) || isAdminUpdate(userId)
           || selfDeletionOk(userId);
@@ -290,7 +392,7 @@ service cloud.firestore {
       match /invitations/{code} {
         // Lecture par qui connaît le code ; seuls les admins les listent.
         allow get: if isSignedIn();
-        allow list: if isAdmin();
+        allow list: if isAdmin() && bounded();
         // Le super-admin n'invite que des admins, dans une organisation créée.
         allow create: if newInvitationOk(code)
           && (isAdmin()
@@ -376,12 +478,17 @@ service cloud.firestore {
           && after.status == before.status
           && isBatchOwner(before)
           && changed.hasOnly(['exportCount', 'exportedKeys', 'exportedSha256', 'lastExportId',
-                              'lastExportedAt', 'toReview', 'updatedAt'])
+                              'lastExportedAt', 'toReview', 'usageId', 'updatedAt'])
           && after.exportCount == before.exportCount + 1
           && after.exportedSha256 == before.pdfSha256
           && after.lastExportedAt == request.time
           && after.toReview == true
           && after.exportedKeys.toSet() == before.exportedKeys.toSet().union(before.itemKeys.toSet())
+          // Seules les cartes jamais sorties de ce lot sont comptées.
+          && (newlyExported(before, after) == 0
+                ? !changed.hasAny(['usageId'])
+                : getAfter(/databases/$(database)/documents/orgs/$(orgId)/usage/$(after.usageId)).data.lastExportId
+                    == after.lastExportId)
           && !exists(eventPath)
           && getAfter(eventPath).data.batchId == batchId
           && reprintsApproved(before);
@@ -424,7 +531,16 @@ service cloud.firestore {
           && isBatchOwner(before)
           && changed.hasOnly(['status', 'items', 'itemKeys', 'reasons', 'cardCount',
                               'reprintCount', 'removedCount', 'mismatchCount', 'updatedAt'])
-          && validBatchContent(after);
+          && validBatchContent(after)
+          && resubmitAllowed(before, after);
+      }
+
+      // Un lot commencé se termine toujours. Quota atteint : il ne peut plus
+      // grandir. Service suspendu : il ne peut que perdre des cartes, sinon un
+      // vieux lot servirait à en imprimer de nouvelles.
+      function resubmitAllowed(before, after) {
+        return before.itemKeys.hasAll(after.itemKeys)
+          || (serviceOpen() && (after.cardCount <= before.cardCount || quotaLeft()));
       }
 
       // Ajout de motifs (carte imprimée entre-temps par un autre lot) pendant
@@ -489,9 +605,10 @@ service cloud.firestore {
         allow get: if isAdmin()
           || (canClasserEtudiant()
               && (resource == null || resource.data.ownerUid == request.auth.uid));
-        allow list: if isAdmin()
-          || (canClasserEtudiant() && resource.data.ownerUid == request.auth.uid);
+        allow list: if bounded() && (isAdmin()
+          || (canClasserEtudiant() && resource.data.ownerUid == request.auth.uid));
         allow create: if canClasserEtudiant()
+          && serviceOpen() && quotaLeft()
           && batchId.matches('^[A-Za-z0-9]{20}$')
           && request.resource.data.keys().hasOnly([
                'ownerUid', 'ownerName', 'status', 'items', 'itemKeys', 'reasons',
@@ -589,7 +706,7 @@ service cloud.firestore {
         // Lecture d'une carte connue (l'opérateur a l'identifiant sous les
         // yeux) ; pas de listing pour les non-admins.
         allow get: if canClasserEtudiant();
-        allow list: if isAdmin();
+        allow list: if isAdmin() && bounded();
         allow create: if cardPrintOk(cardKey);
         allow update: if cardPrintOk(cardKey);
         // Demande d'effacement d'une personne : un admin autre que le dernier
@@ -605,8 +722,10 @@ service cloud.firestore {
       // modification ni suppression.
 
       match /print_events/{eventId} {
-        allow get, list: if isAdmin()
+        allow get: if isAdmin()
           || (isActive() && resource.data.operatorUid == request.auth.uid);
+        allow list: if bounded() && (isAdmin()
+          || (isActive() && resource.data.operatorUid == request.auth.uid));
         allow create: if eventId == request.resource.data.batchId + '_' + request.resource.data.cardKey
           && request.resource.data.keys().hasOnly([
                'batchId', 'cardKey', 'idType', 'value', 'kind', 'reason', 'printIndex',
@@ -626,8 +745,10 @@ service cloud.firestore {
       // ── Sorties de PDF : export_events/{id}, liées au lot (exportOk) ─────
 
       match /export_events/{eventId} {
-        allow get, list: if isAdmin()
+        allow get: if isAdmin()
           || (isActive() && resource.data.operatorUid == request.auth.uid);
+        allow list: if bounded() && (isAdmin()
+          || (isActive() && resource.data.operatorUid == request.auth.uid));
         allow create: if canClasserEtudiant()
           && request.resource.data.keys().hasOnly(['batchId', 'operatorUid', 'operatorName',
                'channel', 'cardCount', 'pdfSha256', 'createdAt', 'expireAt'])
@@ -648,7 +769,7 @@ service cloud.firestore {
 
       match /student_images/{fingerprint} {
         allow get: if canClasserVisite();
-        allow list: if isAdmin(); // Export des données de l'organisation.
+        allow list: if isAdmin() && bounded(); // Export des données de l'organisation.
         allow create, update: if canClasserEtudiant()
           && fingerprint.matches('^[0-9A-F]{32}$')
           && request.resource.data.keys().hasOnly(['batchId', 'createdAt', 'expireAt'])
@@ -666,9 +787,11 @@ service cloud.firestore {
       }
 
       match /duplication_events/{eventId} {
-        allow get, list: if isAdmin()
+        allow get: if isAdmin()
           || (isActive() && resource.data.operatorUid == request.auth.uid);
-        allow create: if canClasserVisite()
+        allow list: if bounded() && (isAdmin()
+          || (isActive() && resource.data.operatorUid == request.auth.uid));
+        allow create: if canClasserVisite() && serviceOpen()
           && request.resource.data.keys().hasOnly(['operatorUid', 'operatorName', 'copies', 'fingerprint',
                                                    'reason', 'createdAt', 'expireAt'])
           && journalExpiryOk(request.resource.data.expireAt)
@@ -693,8 +816,8 @@ service cloud.firestore {
         // `resource == null` : vérifier qu'un rapport final n'existe pas encore.
         allow get: if isAdmin()
           || (isActive() && (resource == null || resource.data.ownerUid == request.auth.uid));
-        allow list: if isAdmin()
-          || (isActive() && resource.data.ownerUid == request.auth.uid);
+        allow list: if bounded() && (isAdmin()
+          || (isActive() && resource.data.ownerUid == request.auth.uid));
         allow create: if request.resource.data.keys().hasOnly([
                'batchId', 'kind', 'ownerUid', 'ownerName', 'createdByUid', 'createdAt', 'seenBy', 'expireAt'])
           && request.resource.data.expireAt == batchAfter(request.resource.data.batchId).expireAt
@@ -750,7 +873,8 @@ service cloud.firestore {
           && feedActionOk(request.resource.data.action,
                           request.resource.data.get('count', null),
                           request.resource.data.get('refId', null));
-        allow get, list: if isAdmin();
+        allow get: if isAdmin();
+        allow list: if isAdmin() && bounded();
         // Journal en ajout seul.
         allow update: if false;
         allow delete: if false;

@@ -9,7 +9,7 @@ const firebase = require('firebase/compat/app');
 const { orgs, scopeTo } = require('./layouts');
 const {
   ST, key, newBatchId, batchDoc, newCards, confirmChunk, recordExport, adminAction,
-  inDays, JOURNAL_END, CARD_END,
+  offer, inDays, JOURNAL_END, CARD_END,
 } = require('./lot_client');
 
 const DELETE = () => firebase.firestore.FieldValue.delete();
@@ -33,7 +33,7 @@ after(async () => { await env.cleanup(); });
 beforeEach(async () => {
   await env.clearFirestore();
   await env.withSecurityRulesDisabled(async (ctx) => {
-    await ctx.firestore().doc('orgs/org-a').set({ name: 'A', createdAt: ST(), updatedAt: ST() });
+    await ctx.firestore().doc('orgs/org-a').set({ name: 'A', createdAt: ST(), updatedAt: ST(), ...offer() });
     await ctx.firestore().doc('platform_admins/plateforme').set({});
     const org = scopeTo('org-a', ctx.firestore());
     for (const [uid, role] of [['chef', 'admin'], ['chef2', 'admin'], ['op', 'user'], ['imp', 'imprimerie']]) {
@@ -215,7 +215,7 @@ describe('depart et suppression d\'un membre', () => {
     assert.equal(member.email, undefined);
     assert.equal(member.status, 'deleted');
     // Plus aucun droit ensuite, pas meme de remettre son email.
-    await assertFails(db('op').collection('batches').where('ownerUid', '==', 'op').get());
+    await assertFails(db('op').collection('batches').where('ownerUid', '==', 'op').limit(500).get());
     await assertFails(db('op').doc('users/op').update({ email: 'op@exemple.test', updatedAt: ST() }));
   });
 
@@ -245,6 +245,6 @@ describe('depart et suppression d\'un membre', () => {
 });
 
 test('export : seul un admin liste les empreintes de cartes', async () => {
-  await assertSucceeds(db('chef').collection('student_images').get());
-  for (const uid of ['op', 'imp', 'plateforme']) await assertFails(db(uid).collection('student_images').get());
+  await assertSucceeds(db('chef').collection('student_images').limit(500).get());
+  for (const uid of ['op', 'imp', 'plateforme']) await assertFails(db(uid).collection('student_images').limit(500).get());
 });

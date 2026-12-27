@@ -35,6 +35,7 @@ class _AdminReportsTabState extends State<AdminReportsTab> {
     }
     final events = await _org.printEvents
         .where('batchId', isEqualTo: batchId)
+        .limit(ReadLimits.max)
         .get();
     return buildBatchReport(
       batchId: batchId,

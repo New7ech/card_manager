@@ -102,7 +102,7 @@ after(async () => {
 beforeEach(async () => {
   await env.clearFirestore();
   await env.withSecurityRulesDisabled(async (ctx) => {
-    await ctx.firestore().doc('orgs/org-a').set({ name: 'A' });
+    await ctx.firestore().doc('orgs/org-a').set({ name: 'A', ...lot.offer() });
     const store = layout.scope(ctx.firestore());
     for (const [uid, profile] of Object.entries(PROFILES)) {
       await store.doc(`users/${uid}`).set({ uid, ...profile });
@@ -396,10 +396,10 @@ describe('sortie du PDF : tracee, datee, attribuee', () => {
     const id = await prepared('ETU-0700');
     await assertSucceeds(out(id));
     await assertSucceeds(out(id, { channel: 'copie' }));
-    const found = await db('admin1').collection('batches').where('toReview', '==', true).get();
+    const found = await db('admin1').collection('batches').where('toReview', '==', true).limit(500).get();
     assert.deepEqual(found.docs.map((d) => d.id), [id]);
     assert.equal(found.docs[0].data().exportCount, 2);
-    const events = await db('admin1').collection('export_events').get();
+    const events = await db('admin1').collection('export_events').limit(500).get();
     assert.equal(events.size, 2);
     assert.equal(events.docs[0].data().operatorName, 'amina_diallo');
   });
@@ -503,7 +503,7 @@ describe('approbation des reimpressions', () => {
     }
     await env.withSecurityRulesDisabled((ctx) =>
       ctx.firestore().doc('orgs/org-a').set({
-        name: 'A', createdAt: Timestamp.now(), updatedAt: Timestamp.now(), reprintApproval: true,
+        name: 'A', createdAt: Timestamp.now(), updatedAt: Timestamp.now(), reprintApproval: true, ...lot.offer(),
       }));
   });
 

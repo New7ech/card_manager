@@ -3,12 +3,15 @@ import 'package:flutter/material.dart';
 
 import '../core/services/account_identity.dart';
 import '../core/services/auth_service.dart';
+import '../core/services/offer.dart';
 import '../core/services/org_paths.dart';
 import '../core/services/organisation_service.dart';
 import 'invitation_dialog.dart';
+import 'offer_dialog.dart';
 
-/// Espace du super-admin : créer une organisation et inviter son admin. Il ne
-/// donne accès à aucune donnée d'une organisation (règles Firestore).
+/// Espace du super-admin : créer une organisation, inviter son admin, régler
+/// son offre et la suspendre. Il ne donne accès à aucune carte, aucun lot ni
+/// aucun membre (règles Firestore).
 class PlatformScreen extends StatefulWidget {
   const PlatformScreen({super.key});
 
@@ -20,8 +23,13 @@ class _PlatformScreenState extends State<PlatformScreen> {
   final _formKey = GlobalKey<FormState>();
   final _name = TextEditingController();
   final _id = TextEditingController();
-  late final _stream = RootPaths.organisations.orderBy('name').snapshots();
+  OfferPlan _plan = OfferPlan.decouverte;
+  int _limit = ReadLimits.page;
+  late var _stream = _load();
   bool _busy = false;
+
+  Stream<QuerySnapshot<Map<String, dynamic>>> _load() =>
+      RootPaths.organisations.orderBy('name').limit(_limit).snapshots();
 
   @override
   void dispose() {
@@ -30,11 +38,12 @@ class _PlatformScreenState extends State<PlatformScreen> {
     super.dispose();
   }
 
-  Future<void> _run(Future<InviteCode> Function() action) async {
+  Future<void> _run(Future<InviteCode?> Function() action) async {
     setState(() => _busy = true);
     try {
       final invite = await action();
-      if (mounted) await showInvitationDialog(context, invite);
+      if (mounted && invite != null)
+        await showInvitationDialog(context, invite);
     } on OrganisationException catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -55,12 +64,51 @@ class _PlatformScreenState extends State<PlatformScreen> {
       final invite = await OrganisationService.instance.create(
         orgId: _id.text.trim(),
         name: _name.text,
+        plan: _plan,
       );
       _name.clear();
       _id.clear();
       return invite;
     });
   }
+
+  Future<void> _editOffer(String orgId, Map<String, dynamic> data) =>
+      _run(() async {
+        final service = OrganisationService.instance;
+        final offer = Offer.fromOrganisation(data);
+        int? used;
+        if (offer != null) {
+          try {
+            used = await service.usedCards(orgId, offer);
+          } catch (_) {
+            // Affiché dans la fenêtre : le réglage reste possible.
+          }
+        }
+        if (!mounted) return null;
+        final changed = await showDialog<Offer>(
+          context: context,
+          builder: (_) => OfferDialog(
+            name: '${data['name'] ?? orgId}',
+            offer: offer,
+            used: used,
+          ),
+        );
+        if (changed == null) return null;
+        await service.setOffer(orgId, changed);
+        if (mounted) {
+          ScaffoldMessenger.of(context)
+            ..hideCurrentSnackBar()
+            ..showSnackBar(const SnackBar(content: Text('Offre enregistrée.')));
+        }
+        return null;
+      });
+
+  String _summary(String orgId, Offer? offer) => offer == null
+      ? '$orgId · aucune offre'
+      : '$orgId · ${offer.plan.label} · ${offer.quotaCards} cartes'
+            '${offer.monthly ? ' par mois' : ''} · '
+            "jusqu'au ${OfferStatus.formatDate(offer.endsAt)}"
+            '${offer.suspended ? ' · SUSPENDUE' : ''}';
 
   @override
   Widget build(BuildContext context) {
@@ -103,6 +151,17 @@ class _PlatformScreenState extends State<PlatformScreen> {
                       ? null
                       : 'De 3 à 30 minuscules, chiffres ou tirets',
                 ),
+                DropdownButtonFormField<OfferPlan>(
+                  initialValue: _plan,
+                  decoration: const InputDecoration(
+                    labelText: 'Offre de départ',
+                  ),
+                  items: [
+                    for (final plan in OfferPlan.values)
+                      DropdownMenuItem(value: plan, child: Text(plan.label)),
+                  ],
+                  onChanged: (plan) => setState(() => _plan = plan ?? _plan),
+                ),
                 const SizedBox(height: 12),
                 FilledButton(
                   onPressed: _busy ? null : _create,
@@ -129,7 +188,12 @@ class _PlatformScreenState extends State<PlatformScreen> {
                     Card(
                       child: ListTile(
                         title: Text('${doc.data()['name'] ?? doc.id}'),
-                        subtitle: Text(doc.id),
+                        subtitle: Text(
+                          _summary(doc.id, Offer.fromOrganisation(doc.data())),
+                        ),
+                        onTap: _busy
+                            ? null
+                            : () => _editOffer(doc.id, doc.data()),
                         trailing: IconButton(
                           tooltip: 'Inviter un administrateur',
                           icon: const Icon(Icons.person_add_alt),
@@ -141,6 +205,14 @@ class _PlatformScreenState extends State<PlatformScreen> {
                                 ),
                         ),
                       ),
+                    ),
+                  if (docs.length == _limit)
+                    TextButton(
+                      onPressed: () => setState(() {
+                        _limit += ReadLimits.page;
+                        _stream = _load();
+                      }),
+                      child: const Text('Voir plus'),
                     ),
                 ],
               );

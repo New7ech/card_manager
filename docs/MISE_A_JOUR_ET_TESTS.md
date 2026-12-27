@@ -86,7 +86,9 @@ vérifier manuellement :
 - l'effacement d'une carte depuis « Historique », avec motif ;
 - « Supprimer mon compte » avec un compte non admin ;
 - la déconnexion puis la connexion d'un autre compte, sans redémarrer l'app ;
-- après confirmation d'un lot, « Enregistrer une copie » n'est plus proposé.
+- après confirmation d'un lot, « Enregistrer une copie » n'est plus proposé ;
+- le bandeau d'offre : alerte à 80 %, quota atteint, organisation suspendue ;
+- un lot commencé avant la suspension peut être sorti puis confirmé.
 
 Une version ne doit pas être distribuée si une régression bloque l'un de ces
 parcours principaux.
@@ -105,6 +107,18 @@ neuf collections sont actives sur le champ `expireAt`. Firestore efface en
 général dans les 24 heures après l'échéance, pas à la minute près. L'émulateur
 n'exécute pas cet effacement : l'essayer sur le projet de test, jamais sur
 `gestioncarte-8c596`.
+
+## Index et lectures
+
+Déployer aussi les index (commande ci-dessus) avant l'application : sans eux,
+« Mes lots en cours » et le tableau de bord ne se chargent pas. L'émulateur ne
+signale pas un index manquant.
+
+Pour mesurer les lectures d'une journée type sur l'émulateur :
+
+```powershell
+npx firebase-tools@16.0.1 emulators:exec --only firestore --project demo-card-manager "node firestore_tests/mesure_lectures.js"
+```
 
 ## Numéro de version
 

@@ -44,6 +44,24 @@ class OrgPaths {
       organisation.collection('duplication_events');
   JsonCollection get reports => organisation.collection('reports');
   JsonCollection get activityFeed => organisation.collection('activity_feed');
+
+  /// Cartes sorties par période, et historique des réglages d'offre.
+  JsonCollection get usage => organisation.collection('usage');
+  JsonCollection get offerEvents => organisation.collection('offer_events');
+}
+
+/// Tailles des listes. Les règles refusent toute liste sans limite ou de plus
+/// de 500 documents : une erreur ne peut pas faire exploser les lectures.
+class ReadLimits {
+  ReadLimits._();
+
+  /// Lots, organisations : une page, puis « Voir plus ».
+  static const page = 20;
+  static const invitations = 50;
+  static const members = 200;
+
+  /// Maximum des règles : tableau de bord et cartes d'un lot (200 au plus).
+  static const max = 500;
 }
 
 /// Documents hors organisation.

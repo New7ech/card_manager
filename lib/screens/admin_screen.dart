@@ -10,6 +10,7 @@ import 'admin_data_tab.dart';
 import 'admin_history_tab.dart';
 import 'admin_invitations_tab.dart';
 import 'admin_reports_tab.dart';
+import 'offer_banner.dart';
 
 class _DashboardUserStats {
   final int activeUsers;
@@ -57,10 +58,39 @@ class AdminScreen extends StatefulWidget {
 class _AdminScreenState extends State<AdminScreen> {
   final OrgPaths _org = OrgPaths.current;
 
-  /// Fenêtre du tableau de bord (4 mois) : borne aussi le nombre de lectures.
-  final Timestamp _since = Timestamp.fromDate(
-    DateTime.now().subtract(const Duration(days: 121)),
-  );
+  /// Fenêtre du tableau de bord, en jours : courte par défaut, car chaque
+  /// ouverture relit les lots de la période.
+  static const _windows = [14, 30, 120];
+  int _days = _windows.first;
+
+  // Écoutes gardées dans des champs : créées dans build(), elles seraient
+  // relancées, et refacturées, à chaque reconstruction.
+  late final _members = _usersCollection.limit(ReadLimits.members).snapshots();
+  late var _confirmed = _loadConfirmed();
+  late var _duplications = _loadDuplications();
+
+  Timestamp get _since =>
+      Timestamp.fromDate(DateTime.now().subtract(Duration(days: _days)));
+
+  Stream<QuerySnapshot<Map<String, dynamic>>> _loadConfirmed() => _org.batches
+      .where('status', isEqualTo: 'impression_confirmee')
+      .where('confirmedAt', isGreaterThanOrEqualTo: _since)
+      .orderBy('confirmedAt', descending: true)
+      .limit(ReadLimits.max)
+      .snapshots();
+
+  Stream<QuerySnapshot<Map<String, dynamic>>> _loadDuplications() => _org
+      .duplicationEvents
+      .where('createdAt', isGreaterThanOrEqualTo: _since)
+      .orderBy('createdAt', descending: true)
+      .limit(ReadLimits.max)
+      .snapshots();
+
+  void _showWindow(int days) => setState(() {
+    _days = days;
+    _confirmed = _loadConfirmed();
+    _duplications = _loadDuplications();
+  });
 
   void _showSnackBar(String message, {bool isError = false}) {
     ScaffoldMessenger.of(context).showSnackBar(
@@ -331,9 +361,11 @@ class _AdminScreenState extends State<AdminScreen> {
     );
   }
 
+  /// Impressions et duplications : calculées à partir des lots confirmés et
+  /// du journal, jamais de compteurs modifiables par les appareils.
   Widget _buildDashboardTab() {
     return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-      stream: _usersCollection.snapshots(),
+      stream: _members,
       builder: (context, snapshot) {
         if (snapshot.hasError) {
           return Center(
@@ -351,34 +383,39 @@ class _AdminScreenState extends State<AdminScreen> {
           return const Center(child: CircularProgressIndicator());
         }
 
-        // Impressions et duplications : calculées à partir des lots confirmés
-        // et du journal (4 derniers mois), jamais de compteurs
-        // modifiables par les appareils.
         final users = snapshot.data!.docs;
         return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-          stream: _org.batches
-              .where('status', isEqualTo: 'impression_confirmee')
-              .where('confirmedAt', isGreaterThanOrEqualTo: _since)
-              .snapshots(),
+          stream: _confirmed,
           builder: (context, batchSnapshot) =>
               StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-                stream: _org.duplicationEvents
-                    .where('createdAt', isGreaterThanOrEqualTo: _since)
-                    .snapshots(),
-                builder: (context, dupSnapshot) => _buildDashboardBody(
-                  _dashboardStats(
-                    users,
-                    batchSnapshot.data?.docs ?? const [],
-                    dupSnapshot.data?.docs ?? const [],
-                  ),
-                ),
+                stream: _duplications,
+                builder: (context, dupSnapshot) {
+                  final batches = batchSnapshot.data?.docs ?? const [];
+                  final copies = dupSnapshot.data?.docs ?? const [];
+                  return _buildDashboardBody(
+                    _dashboardStats(users, batches, copies),
+                    partial:
+                        batches.length == ReadLimits.max ||
+                        copies.length == ReadLimits.max,
+                    failed: batchSnapshot.hasError || dupSnapshot.hasError,
+                    loading:
+                        batchSnapshot.connectionState ==
+                            ConnectionState.waiting ||
+                        dupSnapshot.connectionState == ConnectionState.waiting,
+                  );
+                },
               ),
         );
       },
     );
   }
 
-  Widget _buildDashboardBody(_DashboardUserStats dashboardStats) {
+  Widget _buildDashboardBody(
+    _DashboardUserStats dashboardStats, {
+    required bool partial,
+    required bool failed,
+    required bool loading,
+  }) {
     final primaryColor = Theme.of(context).colorScheme.primary;
     final secondaryColor = Theme.of(context).colorScheme.secondary;
     final activeUsers = dashboardStats.activeUsers;
@@ -394,9 +431,7 @@ class _AdminScreenState extends State<AdminScreen> {
 
     return RefreshIndicator(
       onRefresh: () async {
-        if (mounted) {
-          setState(() {});
-        }
+        if (mounted) _showWindow(_days);
       },
       child: ListView(
         physics: const AlwaysScrollableScrollPhysics(),
@@ -466,6 +501,47 @@ class _AdminScreenState extends State<AdminScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
+                const OfferBanner(always: true),
+                SegmentedButton<int>(
+                  segments: [
+                    for (final days in _windows)
+                      ButtonSegment(value: days, label: Text('$days jours')),
+                  ],
+                  selected: {_days},
+                  onSelectionChanged: (days) => _showWindow(days.single),
+                ),
+                const SizedBox(height: 12),
+                if (loading)
+                  const Padding(
+                    padding: EdgeInsets.only(bottom: 12),
+                    child: Row(
+                      children: [
+                        SizedBox.square(
+                          dimension: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
+                        SizedBox(width: 12),
+                        Text('Calcul des totaux de la période…'),
+                      ],
+                    ),
+                  )
+                else if (failed)
+                  const Padding(
+                    padding: EdgeInsets.only(bottom: 12),
+                    child: Text(
+                      'Totaux incomplets : lecture impossible. Vérifiez la '
+                      'connexion.',
+                    ),
+                  )
+                else if (partial)
+                  const Padding(
+                    padding: EdgeInsets.only(bottom: 12),
+                    child: Text(
+                      'Totaux partiels : seuls les ${ReadLimits.max} derniers '
+                      'enregistrements sont lus. Choisissez une période plus '
+                      'courte.',
+                    ),
+                  ),
                 _buildKpiGrid(
                   activeUsers: activeUsers,
                   classifiedCards: classifiedCards,
@@ -665,13 +741,13 @@ class _AdminScreenState extends State<AdminScreen> {
           _buildKpiCard(
             icon: Icons.verified_rounded,
             value: confirmedPrints.toString(),
-            label: 'Impressions confirmées (4 mois)',
+            label: 'Impressions confirmées ($_days jours)',
             color: secondary,
           ),
           _buildKpiCard(
             icon: Icons.replay_rounded,
             value: reprints.toString(),
-            label: 'Réimpressions (4 mois)',
+            label: 'Réimpressions ($_days jours)',
             color: Colors.red.shade700,
           ),
           _buildKpiCard(
@@ -689,7 +765,7 @@ class _AdminScreenState extends State<AdminScreen> {
           _buildKpiCard(
             icon: Icons.copy_all_rounded,
             value: duplicatedCards.toString(),
-            label: 'Copies generees (4 mois)',
+            label: 'Copies generees ($_days jours)',
             color: Colors.orange.shade700,
           ),
         ];
@@ -1062,7 +1138,7 @@ class _AdminScreenState extends State<AdminScreen> {
     final currentUser = AuthService.instance.currentUser;
 
     return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-      stream: _usersCollection.snapshots(),
+      stream: _members,
       builder: (context, snapshot) {
         if (snapshot.hasError) {
           return Center(

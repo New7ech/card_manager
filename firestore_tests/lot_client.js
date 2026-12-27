@@ -7,6 +7,14 @@ const inDays = (n) => firebase.firestore.Timestamp.fromMillis(Date.now() + n * 2
 // Durées par défaut des règles : journaux 120 jours, cartes 365 jours.
 const JOURNAL_END = () => inDays(120);
 const CARD_END = () => inDays(365);
+/** Offre en cours, comme le super-admin l'enregistre. */
+const offer = (extra = {}) => ({
+  plan: 'atelier', quotaCards: 2500, quotaMode: 'mois', quotaId: 'offre-202612010000',
+  offerEndsAt: inDays(300), suspended: false, ...extra,
+});
+const usageIdOf = (org, date = new Date()) => (org.quotaMode === 'total'
+  ? org.quotaId
+  : `mois-${date.getUTCFullYear()}-${date.getUTCMonth() + 1}`);
 const key = (value) => `matricule_${encodeURIComponent(value)}`;
 
 let counter = 0;
@@ -139,11 +147,24 @@ async function confirmChunk(client, actorUid, batchId, options = {}) {
 
 /** Sortie du PDF, comme FirestoreBatchBackend.recordExport. */
 async function recordExport(client, uid, batchId, options = {}) {
-  const { channel = 'partage', batchPatch = {}, eventPatch = {}, skipEvent } = options;
+  const { channel = 'partage', batchPatch = {}, eventPatch = {}, skipEvent, skipUsage, usagePatch = {}, usageId } = options;
   return client.runTransaction(async (tx) => {
     const ref = client.doc(`batches/${batchId}`);
     const b = (await tx.get(ref)).data();
     const event = client.collection('export_events').doc();
+    const fresh = b.itemKeys.filter((k) => !b.exportedKeys.includes(k)).length;
+    let period = null;
+    if (fresh > 0) {
+      period = usageId ?? usageIdOf((await tx.get(client.org)).data());
+      const usage = client.doc(`usage/${period}`);
+      const exported = (await tx.get(usage)).data()?.exported ?? 0;
+      if (!skipUsage) {
+        tx.set(usage, {
+          exported: exported + fresh, lastBatchId: batchId, lastExportId: event.id, updatedAt: ST(),
+          ...usagePatch,
+        });
+      }
+    }
     if (!skipEvent) {
       tx.set(event, {
         batchId, operatorUid: uid, operatorName: b.ownerName, channel,
@@ -158,6 +179,7 @@ async function recordExport(client, uid, batchId, options = {}) {
       lastExportId: event.id,
       lastExportedAt: ST(),
       toReview: true,
+      ...(period ? { usageId: period } : {}),
       updatedAt: ST(),
       ...batchPatch,
     });
@@ -176,4 +198,4 @@ async function adminAction(client, uid, username, path, action, refId, data, log
   return write.commit();
 }
 
-module.exports = { inDays, JOURNAL_END, CARD_END, recordExport, adminAction, ST, key, newBatchId, batchDoc, newCards, confirmChunk };
+module.exports = { offer, usageIdOf, inDays, JOURNAL_END, CARD_END, recordExport, adminAction, ST, key, newBatchId, batchDoc, newCards, confirmChunk };

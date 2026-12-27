@@ -25,6 +25,22 @@ class MyBatchesScreen extends StatefulWidget {
 class _MyBatchesScreenState extends State<MyBatchesScreen> {
   final OrgPaths _org = OrgPaths.current;
   bool _isBusy = false;
+  int _limit = ReadLimits.page;
+  late var _stream = _load();
+
+  /// Lots non terminés seulement, les plus récents d'abord.
+  Stream<QuerySnapshot<Map<String, dynamic>>> _load() => _org.batches
+      .where('ownerUid', isEqualTo: AuthService.instance.currentUser?.id ?? '')
+      .where(
+        'status',
+        whereIn: [
+          for (final s in BatchStatus.values)
+            if (!s.isTerminal) s.value,
+        ],
+      )
+      .orderBy('updatedAt', descending: true)
+      .limit(_limit)
+      .snapshots();
 
   void _showSnackBar(String message, {bool isError = false}) {
     if (!mounted) return;
@@ -148,11 +164,10 @@ class _MyBatchesScreenState extends State<MyBatchesScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final uid = AuthService.instance.currentUser?.id ?? '';
     return Scaffold(
       appBar: AppBar(title: const Text('Mes lots en cours')),
       body: StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-        stream: _org.batches.where('ownerUid', isEqualTo: uid).snapshots(),
+        stream: _stream,
         builder: (context, snapshot) {
           if (snapshot.hasError) {
             return const Center(child: Text('Impossible de charger les lots.'));
@@ -160,18 +175,23 @@ class _MyBatchesScreenState extends State<MyBatchesScreen> {
           if (!snapshot.hasData) {
             return const Center(child: CircularProgressIndicator());
           }
-          final docs = snapshot.data!.docs.where((doc) {
-            final status = BatchStatus.tryParse(
-              doc.data()['status'] as String?,
-            );
-            return status != null && !status.isTerminal;
-          }).toList();
+          final docs = snapshot.data!.docs;
           if (docs.isEmpty) {
             return const Center(child: Text('Aucun lot en cours.'));
           }
           return ListView(
             padding: const EdgeInsets.all(16),
-            children: [for (final doc in docs) _buildTile(doc)],
+            children: [
+              for (final doc in docs) _buildTile(doc),
+              if (docs.length == _limit)
+                TextButton(
+                  onPressed: () => setState(() {
+                    _limit += ReadLimits.page;
+                    _stream = _load();
+                  }),
+                  child: const Text('Voir plus'),
+                ),
+            ],
           );
         },
       ),

@@ -14,6 +14,7 @@ import '../core/services/hash_service.dart';
 import '../core/services/pdf_service.dart';
 import '../core/services/private_pdfs.dart';
 import 'ocr_report.dart';
+import 'offer_banner.dart';
 import '../core/services/auth_service.dart';
 import '../core/services/batch_service.dart';
 import '../core/services/card_identifier.dart';
@@ -850,6 +851,7 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
                   const SizedBox(height: 16),
                   _buildHeader(),
                   const SizedBox(height: 32),
+                  const OfferBanner(),
                   ..._buildMenuForRole(),
                   const SizedBox(height: 28),
                   _buildInfoBanner(),

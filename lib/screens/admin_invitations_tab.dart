@@ -20,6 +20,7 @@ class _AdminInvitationsTabState extends State<AdminInvitationsTab> {
   final OrgPaths _org = OrgPaths.current;
   late final _stream = _org.invitations
       .where('usedByUid', isNull: true)
+      .limit(ReadLimits.invitations)
       .snapshots();
 
   AppRole _role = AppRole.user;

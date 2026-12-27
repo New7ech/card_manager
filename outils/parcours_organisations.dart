@@ -10,6 +10,7 @@ import 'package:card_manager/core/services/app_environment.dart';
 import 'package:card_manager/core/services/auth_service.dart';
 import 'package:card_manager/core/services/batch_service.dart';
 import 'package:card_manager/core/services/batch_state.dart';
+import 'package:card_manager/core/services/offer.dart';
 import 'package:card_manager/core/services/org_paths.dart';
 import 'package:card_manager/core/services/organisation_export.dart';
 import 'package:card_manager/core/services/organisation_service.dart';
@@ -135,13 +136,14 @@ Future<void> _run() async {
     adminCode = (await OrganisationService.instance.create(
       orgId: orgId,
       name: 'Parcours fictif',
+      plan: OfferPlan.atelier,
     )).toString();
     return true;
   });
   await _step('super-admin : aucun acces aux lots ni aux membres', () async {
     final org = OrgPaths(orgId);
-    return await _denied(() => org.batches.get()) &&
-        await _denied(() => org.members.get());
+    return await _denied(() => org.batches.limit(1).get()) &&
+        await _denied(() => org.members.limit(1).get());
   });
   await _auth.logout();
 
@@ -235,7 +237,7 @@ Future<void> _run() async {
   });
   await _step('operateur : autre organisation refusee', () async {
     final other = OrgPaths('imprimerie-fictive');
-    return await _denied(() => other.batches.get()) &&
+    return await _denied(() => other.batches.limit(ReadLimits.max).get()) &&
         await _denied(() => other.organisation.get());
   });
   await _auth.logout();
@@ -250,10 +252,14 @@ Future<void> _run() async {
       final org = OrgPaths.current;
       final batches = await org.batches
           .where('status', isEqualTo: 'impression_confirmee')
+          .limit(ReadLimits.max)
           .get();
-      final reports = await org.reports.get();
-      final feed = await org.activityFeed.get();
-      final open = await org.batches.where('toReview', isEqualTo: true).get();
+      final reports = await org.reports.limit(ReadLimits.max).get();
+      final feed = await org.activityFeed.limit(ReadLimits.max).get();
+      final open = await org.batches
+          .where('toReview', isEqualTo: true)
+          .limit(ReadLimits.max)
+          .get();
       return batches.size == 2 &&
           reports.size == 3 &&
           feed.size == 2 &&
@@ -263,7 +269,10 @@ Future<void> _run() async {
   await _step('admin : verifie la sortie, n\'efface aucun journal', () async {
     final org = OrgPaths.current;
     await AdminActions.reviewExport(cancelledId, 'Planche detruite');
-    final open = await org.batches.where('toReview', isEqualTo: true).get();
+    final open = await org.batches
+        .where('toReview', isEqualTo: true)
+        .limit(ReadLimits.max)
+        .get();
     final event = (await org.exportEvents.limit(1).get()).docs.single;
     return open.size == 0 && await _denied(() => event.reference.delete());
   });
@@ -341,6 +350,7 @@ Future<void> _run() async {
     await AdminActions.resetStats(operatorUid, 'operateur');
     final logs = await OrgPaths.current.activityFeed
         .where('action', isEqualTo: 'Reinitialisation Stats')
+        .limit(ReadLimits.max)
         .get();
     return logs.docs.single.data()['refId'] == operatorUid;
   });
@@ -355,6 +365,7 @@ Future<void> _run() async {
       final log =
           (await org.activityFeed
                   .where('action', isEqualTo: 'Export Donnees')
+                  .limit(ReadLimits.max)
                   .get())
               .docs
               .single;
@@ -380,7 +391,10 @@ Future<void> _run() async {
       const cardKey = 'matricule_ETU-0003';
       await AdminActions.eraseCard(cardKey, 'Demande ecrite');
       final hash = sha256.convert(utf8.encode(cardKey)).toString();
-      final log = await org.activityFeed.where('refId', isEqualTo: hash).get();
+      final log = await org.activityFeed
+          .where('refId', isEqualTo: hash)
+          .limit(ReadLimits.max)
+          .get();
       final draft = await _draft(['ETU-0003']);
       return !(await org.cards.doc(cardKey).get()).exists &&
           !'${log.docs.single.data()}'.contains('ETU-0003') &&
@@ -429,6 +443,7 @@ Future<void> _run() async {
     final member =
         (await OrgPaths.current.members
                 .where('username', isEqualTo: 'depart')
+                .limit(ReadLimits.max)
                 .get())
             .docs
             .single
@@ -437,6 +452,87 @@ Future<void> _run() async {
         !member.containsKey('email') &&
         member['expireAt'] is Timestamp;
   });
+  await _auth.logout();
+
+  final organisations = OrganisationService.instance;
+  Future<Offer> readOffer() async => Offer.fromOrganisation(
+    (await OrgPaths(orgId).organisation.get()).data(),
+  )!;
+  late int used;
+  late String openBatch;
+  Future<void> asPlatform() =>
+      _login('super-admin@exemple.test', '', 'fictif-123456');
+
+  await _step('super-admin : lit le volume et fixe un quota atteint', () async {
+    await asPlatform();
+    final offer = await readOffer();
+    used = await organisations.usedCards(orgId, offer);
+    await organisations.setOffer(orgId, offer.copyWith(quotaCards: used));
+    return used >= 10;
+  });
+  await _auth.logout();
+  await _step('operateur : quota atteint, nouveau lot refuse', () async {
+    await _login('operateur', orgId, _password);
+    await _auth.openSession(orgId);
+    final draft = await _draft(['ETU-0900']);
+    return _refused(() => BatchService.instance.submit(draft), 'atteint');
+  });
+  await _auth.logout();
+  await _step('super-admin : ajoute des cartes', () async {
+    await asPlatform();
+    final offer = await readOffer();
+    await organisations.setOffer(orgId, offer.copyWith(quotaCards: used + 100));
+    return true;
+  });
+  await _auth.logout();
+  await _step(
+    'operateur : deux sorties du meme lot, une seule comptee',
+    () async {
+      await _login('operateur', orgId, _password);
+      await _auth.openSession(orgId);
+      openBatch = await BatchService.instance.submit(
+        await _draft(['ETU-0901']),
+      );
+      await _export(openBatch);
+      await BatchService.instance.recordExport(openBatch, channel: 'copie');
+      final now = await organisations.usedCards(orgId, await readOffer());
+      return now == used + 1;
+    },
+  );
+  await _auth.logout();
+  await _step('super-admin : suspend l\'organisation', () async {
+    await asPlatform();
+    final offer = await readOffer();
+    await organisations.setOffer(orgId, offer.copyWith(suspended: true));
+    return (await readOffer()).suspended;
+  });
+  await _auth.logout();
+  await _step('suspendu : nouveau lot refuse, lot commence confirme', () async {
+    await _login('operateur', orgId, _password);
+    await _auth.openSession(orgId);
+    final service = BatchService.instance;
+    final draft = await _draft(['ETU-0902']);
+    final refused = await _refused(() => service.submit(draft), 'suspendu');
+    await service.transition(
+      openBatch,
+      BatchStatus.pdfPrepare,
+      BatchStatus.envoyeImprimerie,
+    );
+    final result = await service.confirm(
+      openBatch,
+      BatchStatus.envoyeImprimerie,
+    );
+    return refused && result.ok;
+  });
+  await _auth.logout();
+  await _step('suspendu : l\'admin exporte toujours ses donnees', () async {
+    await _login(adminEmail, '', _password);
+    await _auth.openSession(orgId);
+    final data = jsonDecode(utf8.decode(await OrganisationExport.run())) as Map;
+    return (data['usage'] as List).isNotEmpty &&
+        (data['offer_events'] as List).length == 4;
+  });
+
   await _step('admin : change le role puis bloque l\'operateur', () async {
     final r = await _auth.changeUserRole(
       targetUid: operatorUid,

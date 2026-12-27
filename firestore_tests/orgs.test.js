@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const { assertFails, assertSucceeds } = require('@firebase/rules-unit-testing');
 const firebase = require('firebase/compat/app');
 const { orgs } = require('./layouts');
-const { ST } = require('./lot_client');
+const { ST, offer } = require('./lot_client');
 
 const { Timestamp } = firebase.firestore;
 const inDays = (n) => Timestamp.fromMillis(Date.now() + n * 24 * 3600 * 1000);
@@ -53,7 +53,7 @@ beforeEach(async () => {
     const store = ctx.firestore();
     await store.doc('platform_admins/plateforme').set({});
     for (const orgId of ['org-a', 'org-b']) {
-      await store.doc(`orgs/${orgId}`).set({ name: orgId, createdAt: Timestamp.now(), updatedAt: Timestamp.now() });
+      await store.doc(`orgs/${orgId}`).set({ name: orgId, createdAt: Timestamp.now(), updatedAt: Timestamp.now(), ...offer() });
     }
     for (const [uid, role] of [['adminA', 'admin'], ['opA', 'user']]) {
       await store.doc(`users/${uid}`).set({ orgId: 'org-a', createdAt: Timestamp.now() });
@@ -66,16 +66,30 @@ beforeEach(async () => {
 });
 
 describe('organisations', () => {
-  const org = (extra = {}) => ({ name: 'Imprimerie fictive', createdAt: ST(), updatedAt: ST(), ...extra });
+  const org = (extra = {}) => ({
+    name: 'Imprimerie fictive', createdAt: ST(), updatedAt: ST(), ...offer(), offerEventId: 'e1', ...extra,
+  });
+  const event = (by, extra = {}) => ({ ...offer(), byUid: by, createdAt: ST(), ...extra });
+  /** Organisation et trace de son offre, dans la même écriture. */
+  const create = (uid, id, extra = {}) => {
+    const store = db(uid);
+    const batch = store.batch();
+    const data = org(extra);
+    batch.set(store.doc(`orgs/${id}`), data);
+    batch.set(store.doc(`orgs/${id}/offer_events/e1`), event(uid, { offerEndsAt: data.offerEndsAt }));
+    return batch.commit();
+  };
 
   test('le super-admin cree l\'organisation et invite son premier admin', async () => {
     const store = db('plateforme');
     const batch = store.batch();
-    batch.set(store.doc('orgs/org-c'), org());
+    const data = org();
+    batch.set(store.doc('orgs/org-c'), data);
+    batch.set(store.doc('orgs/org-c/offer_events/e1'), event('plateforme', { offerEndsAt: data.offerEndsAt }));
     batch.set(store.doc(`orgs/org-c/invitations/${CODE}`), invitation('plateforme', { role: 'admin' }));
     await assertSucceeds(batch.commit());
     await assertSucceeds(join('chefC', { orgId: 'org-c', member: { role: 'admin' } }));
-    await assertSucceeds(db('chefC').collection('orgs/org-c/members').get());
+    await assertSucceeds(db('chefC').collection('orgs/org-c/members').limit(500).get());
   });
 
   test('le super-admin n\'invite ni operateur, ni dans une organisation inexistante', async () => {
@@ -87,18 +101,20 @@ describe('organisations', () => {
 
   test('personne d\'autre ne cree, ne modifie ni ne liste les organisations', async () => {
     for (const uid of ['adminA', 'opA', 'libre']) {
-      await assertFails(db(uid).doc('orgs/org-c').set(org()));
+      await assertFails(create(uid, 'org-c'));
       await assertFails(db(uid).doc('orgs/org-a').update({ name: 'X', updatedAt: ST() }));
-      await assertFails(db(uid).collection('orgs').get());
+      await assertFails(db(uid).collection('orgs').limit(500).get());
     }
-    await assertSucceeds(db('plateforme').collection('orgs').get());
+    await assertSucceeds(db('plateforme').collection('orgs').limit(500).get());
   });
 
   test('identifiant ou contenu invalide refuse', async () => {
     const store = db('plateforme');
-    for (const id of ['Org-C', 'a', '-abc', 'abc-', 'a b c']) await assertFails(store.doc(`orgs/${id}`).set(org()));
-    await assertFails(store.doc('orgs/org-c').set(org({ name: '' })));
-    await assertFails(store.doc('orgs/org-c').set(org({ autre: 1 })));
+    for (const id of ['Org-C', 'a', '-abc', 'abc-', 'a b c']) await assertFails(create('plateforme', id));
+    await assertFails(create('plateforme', 'org-c', { name: '' }));
+    await assertFails(create('plateforme', 'org-c', { autre: 1 }));
+    await assertFails(store.doc('orgs/org-c').set(org())); // Sans trace.
+    await assertSucceeds(create('plateforme', 'org-c'));
   });
 
   test('personne ne se nomme super-admin', async () => {
@@ -143,7 +159,7 @@ describe('arrivee d\'un membre', () => {
     await assertSucceeds(join('nouveau'));
     const me = await db('nouveau').doc('orgs/org-a/members/nouveau').get();
     assert.equal(me.data().role, 'user');
-    await assertFails(db('nouveau').collection('orgs/org-a/members').get());
+    await assertFails(db('nouveau').collection('orgs/org-a/members').limit(500).get());
   });
 
   test('code inconnu, expire, deja utilise ou d\'une autre organisation : refuse', async () => {

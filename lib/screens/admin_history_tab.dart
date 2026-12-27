@@ -25,6 +25,8 @@ class _AdminHistoryTabState extends State<AdminHistoryTab> {
 
   final OrgPaths _org = OrgPaths.current;
 
+  late final _members = _org.members.limit(ReadLimits.members).snapshots();
+
   JsonCollection get _events => _org.printEvents;
 
   @override
@@ -173,7 +175,7 @@ class _AdminHistoryTabState extends State<AdminHistoryTab> {
           style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
         ),
         StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-          stream: _org.members.snapshots(),
+          stream: _members,
           builder: (context, snapshot) {
             final users = snapshot.data?.docs ?? [];
             return DropdownButton<String>(

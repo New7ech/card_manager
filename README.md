@@ -69,6 +69,13 @@ invite ensuite son équipe (panneau admin, onglet « Invitations »). Il n'y a p
 d'inscription libre. Le compte super-admin est désigné hors de l'application,
 par un document `platform_admins/{uid}`.
 
+## Offre et suspension
+
+Le super-admin touche une organisation pour régler sa formule, son nombre de
+cartes, sa date de fin, ou la suspendre. Sont comptées les cartes sorties en
+PDF, une seule fois par lot. Quota atteint ou service suspendu : aucun nouveau
+lot, mais les lots commencés se terminent et les données restent accessibles.
+
 ## Données personnelles
 
 L'admin d'une organisation règle les durées de conservation, exporte toutes les

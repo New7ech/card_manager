@@ -69,6 +69,7 @@ lib/
 │   ├── database_service.dart    # DatabaseService.instance — logs/stats JSON locaux, ActivityLog
 │   ├── telegram_service.dart    # TelegramService.instance — purge du token local des anciennes versions
 │   ├── retention.dart           # RetentionPeriods — durées de conservation et dates de fin
+│   ├── offer.dart               # Offer / OfferStatus — offre, quota, suspension (Dart pur)
 │   ├── organisation_export.dart # OrganisationExport — export JSON complet
 │   ├── private_pdfs.dart        # PrivatePdfs — PDF privés et leur nettoyage
 │   ├── firestore_cache.dart     # FirestoreCache — effacement du cache à la déconnexion
@@ -80,7 +81,9 @@ lib/
 │   ├── session_gate.dart        # SessionGate — users/{uid} → organisation, invitation ou super-admin
 │   ├── my_account_screen.dart   # « Mon compte » : mot de passe, email de récupération
 │   ├── admin_invitations_tab.dart / invitation_dialog.dart # Onglet « Invitations », code à partager
-│   ├── platform_screen.dart     # Super-admin : organisations et leurs admins
+│   ├── platform_screen.dart     # Super-admin : organisations, admins et offres
+│   ├── offer_dialog.dart        # Réglage de l'offre par le super-admin
+│   ├── offer_banner.dart        # Bandeau volume / suspension (menu et tableau de bord)
 │   ├── home_screen.dart         # Contient MainMenuScreen (menu filtré par rôle + zone Maintenance admin)
 │   ├── role_guard.dart          # RoleGuard — garde de route, réévaluée en temps réel
 │   ├── student_batch_screen.dart # « Classer carte d'étudiant » : identification, historique, décisions, cycle du lot
@@ -161,14 +164,14 @@ l'application en service perdrait tout accès. `AppEnvironment.productionOpen` r
 la migration vers le nouveau projet Firebase (lot 1G) n'est pas faite.
 
 - Structure : `orgs/{orgId}/{members,usernames,invitations,batches,cards,print_events,`
-  `duplication_events,export_events,student_images,reports,activity_feed}`. `users/{uid}` ne garde que `orgId` et des dates.
+  `duplication_events,export_events,student_images,reports,activity_feed,usage,offer_events}`. `users/{uid}` ne garde que `orgId` et des dates.
 - Aucun `.collection(` ni chemin de document hors de `org_paths.dart` (`test/org_paths_test.dart`).
 - L'organisation vient du **chemin**, les droits de `orgs/{orgId}/members/{uid}`. Jamais de champ
   `orgId` à filtrer dans une requête, jamais de règle « collection group ».
 - Un compte = une organisation, définitive. Arrivée par invitation (12 caractères, 7 jours, un seul
   usage) : fiche, `users/{uid}`, nom réservé et invitation utilisée dans une même transaction.
 - Super-admin (`platform_admins/{uid}`, ajouté hors de l'app) : crée et renomme les organisations,
-  invite des admins ; aucun accès aux lots, cartes, journaux ou membres. Il pourrait toutefois
+  invite des admins, règle l'offre et lit le nombre de cartes sorties ; aucun accès aux lots, cartes, journaux ou membres. Il pourrait toutefois
   s'inviter comme admin avec un autre compte : l'invitation et le membre restent alors visibles.
 - Cache hors ligne de Firestore : effacé à la déconnexion (`FirestoreCache`). Android : tout de suite ;
   ordinateur, ou effacement interrompu : au démarrage suivant, grâce au fichier `cache_a_effacer`.
@@ -177,6 +180,25 @@ la migration vers le nouveau projet Firebase (lot 1G) n'est pas faite.
   est la matrice d'accès croisés avec sa contre-épreuve. **Toute nouvelle collection s'y ajoute.**
 - Limite Firestore (10 accès par opération, 20 par transaction) : `orgs_limits.test.js` garantit une
   marge pour la confirmation de 6 cartes. Le relancer avant d'ajouter un `get`/`exists`.
+
+## 💳 Offre, quota, suspension et lectures
+
+- L'offre est sur `orgs/{orgId}` (`plan`, `quotaCards`, `quotaMode` `mois`|`total`, `quotaId`,
+  `offerEndsAt`, `suspended`), réglée par le super-admin seul, avec sa trace dans `offer_events`
+  (même transaction, `offerEventId`). **Sans offre, aucun nouveau lot** : la migration doit en créer une.
+- `usage/{mois-AAAA-M | quotaId}.exported` compte les cartes **sorties en PDF**, jamais confirmées.
+  Il n'avance que dans la transaction de `recordExport`, du nombre exact de clés nouvelles dans
+  `exportedKeys` : la même carte réexportée dans le même lot n'est pas recomptée. Mois en UTC.
+- Quota atteint : nouveaux lots refusés, lots commencés terminés normalement (sans grandir). Alerte à
+  80 %. Le quota peut être dépassé par les lots déjà commencés : c'est voulu.
+- Suspension ou offre échue : ni nouveau lot, ni carte de visite, ni carte nouvelle dans un ancien
+  lot. Export, confirmation, consultation et export des données restent ouverts.
+- `OfferStatus` (app) est le miroir de `serviceOpen`, `quotaLeft` et `resubmitAllowed` (règles).
+- **Toute liste a une limite de 500 au plus** (`ReadLimits`) : les règles refusent les autres. Une
+  écoute se garde dans un champ, jamais créée dans `build()`.
+- Lectures d'une journée type : `firestore_tests/mesure_lectures.js`. Les documents rendus sont
+  mesurés ; ceux des règles sont calculés à la main : mettre ces nombres à jour avec les règles.
+- Non appliqués par le code : nombre de comptes par offre, approbation réservée aux offres payantes.
 
 ## 🪪 Identification des cartes et historique central
 
@@ -328,8 +350,8 @@ dans la même transaction, sinon l'action échoue), et `'Depart'` (membre non ad
 compte). Horodatage serveur obligatoire ; ajout seul.
 
 Le tableau de bord admin **calcule** les impressions confirmées, réimpressions, top classeurs et
-copies à partir des lots confirmés et de `duplication_events` (requêtes bornées aux 4
-derniers mois) : aucun compteur modifiable par les appareils. `users/{uid}.stats` ne sert
+copies à partir des lots confirmés et de `duplication_events` (14 jours par défaut, 30 ou
+120 au choix, 500 documents au plus par requête) : aucun compteur modifiable par les appareils. `users/{uid}.stats` ne sert
 plus qu'à l'OCR et aux anciens compteurs gelés (`stats.classement`, affiché « ancien compteur »).
 Un admin peut remettre a zero les champs `stats.*` d'un utilisateur ; cela ne supprime jamais
 l'historique.

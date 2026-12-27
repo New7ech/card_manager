@@ -1,6 +1,7 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 
 import 'batch_state.dart';
+import 'offer.dart';
 import 'org_paths.dart';
 import 'retention.dart';
 
@@ -164,6 +165,18 @@ class FirestoreBatchBackend implements BatchBackend {
 
   JsonDocument _batch(String id) => _org.batches.doc(id);
 
+  /// Cartes sorties sur la période en cours, lues dans [tx].
+  Future<OfferStatus> _offerStatus(
+    Transaction tx,
+    Map<String, dynamic>? organisation,
+  ) async {
+    final now = DateTime.now();
+    final offer = Offer.fromOrganisation(organisation);
+    if (offer == null) return OfferStatus(null, 0, now);
+    final usage = (await tx.get(_org.usage.doc(offer.usageId(now)))).data();
+    return OfferStatus(offer, (usage?['exported'] as num? ?? 0).toInt(), now);
+  }
+
   /// Transaction qui garde le motif d'un refus : sur le web, Firestore ne
   /// rend pas l'exception Dart telle quelle.
   Future<T> _transaction<T>(Future<T> Function(Transaction tx) body) async {
@@ -196,7 +209,9 @@ class FirestoreBatchBackend implements BatchBackend {
     return _transaction((tx) async {
       final ref = _batch(batchId);
       final snap = await tx.get(ref);
-      final periods = await RetentionPeriods.read(tx, _org);
+      final org = (await tx.get(_org.organisation)).data();
+      final offer = await _offerStatus(tx, org);
+      final periods = RetentionPeriods.fromOrganisation(org);
       final cardsExpireAt =
           snap.data()?['cardsExpireAt'] as Timestamp? ?? periods.cardEnd;
       if (snap.exists) {
@@ -207,12 +222,19 @@ class FirestoreBatchBackend implements BatchBackend {
             'Le lot est deja a l\'etat « ${BatchStatus.tryParse(status as String?)?.label ?? status} ».',
           );
         }
+        final refusal = offer.resubmitRefusal(
+          List<String>.from(snap.data()!['itemKeys'] as List),
+          List<String>.from(content['itemKeys'] as List),
+        );
+        if (refusal != null) throw BatchException(refusal);
         tx.update(ref, {
           ...content,
           'status': BatchStatus.controle.value,
           'updatedAt': FieldValue.serverTimestamp(),
         });
       } else {
+        final refusal = offer.newBatchRefusal;
+        if (refusal != null) throw BatchException(refusal);
         tx.set(ref, {
           ...content,
           'ownerUid': ownerUid,
@@ -255,6 +277,29 @@ class FirestoreBatchBackend implements BatchBackend {
       final b = (await tx.get(ref)).data();
       if (b == null) throw const BatchException('Lot introuvable.');
       final event = _org.exportEvents.doc();
+      final exported = List<String>.from(b['exportedKeys'] as List).toSet();
+      final itemKeys = List<String>.from(b['itemKeys'] as List);
+      // Une carte déjà sortie de ce lot n'est jamais recomptée.
+      final fresh = itemKeys.where((k) => !exported.contains(k)).length;
+      String? usageId;
+      if (fresh > 0) {
+        final offer = Offer.fromOrganisation(
+          (await tx.get(_org.organisation)).data(),
+        );
+        if (offer == null) {
+          throw const BatchException('Aucune offre active.');
+        }
+        usageId = offer.usageId(DateTime.now());
+        final usage = _org.usage.doc(usageId);
+        final before = ((await tx.get(usage)).data()?['exported'] as num? ?? 0)
+            .toInt();
+        tx.set(usage, {
+          'exported': before + fresh,
+          'lastBatchId': batchId,
+          'lastExportId': event.id,
+          'updatedAt': FieldValue.serverTimestamp(),
+        });
+      }
       tx.set(event, {
         'batchId': batchId,
         'operatorUid': uid,
@@ -267,10 +312,8 @@ class FirestoreBatchBackend implements BatchBackend {
       });
       tx.update(ref, {
         'exportCount': (b['exportCount'] as num).toInt() + 1,
-        'exportedKeys': {
-          ...List<String>.from(b['exportedKeys'] as List),
-          ...List<String>.from(b['itemKeys'] as List),
-        }.toList(),
+        'exportedKeys': {...exported, ...itemKeys}.toList(),
+        'usageId': ?usageId,
         'exportedSha256': b['pdfSha256'],
         'lastExportId': event.id,
         'lastExportedAt': FieldValue.serverTimestamp(),
@@ -536,7 +579,14 @@ class FirestoreBatchBackend implements BatchBackend {
     // Transaction (et non écriture simple) : échoue hors ligne au lieu
     // d'être mise en file, pour ne jamais générer de PDF non tracé.
     return _transaction((tx) async {
-      final end = (await RetentionPeriods.read(tx, _org)).journalEnd;
+      final org = (await tx.get(_org.organisation)).data();
+      final closed = OfferStatus(
+        Offer.fromOrganisation(org),
+        0,
+        DateTime.now(),
+      ).closedReason;
+      if (closed != null) throw BatchException(closed);
+      final end = RetentionPeriods.fromOrganisation(org).journalEnd;
       tx.set(eventRef, {
         'expireAt': end,
         'operatorUid': uid,

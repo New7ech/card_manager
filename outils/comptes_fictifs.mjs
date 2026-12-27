@@ -45,6 +45,9 @@ async function write(path, fields) {
 
 await write(`orgs/${ORG}`, {
   name: string('Imprimerie Fictive'), createdAt: now(), updatedAt: now(),
+  plan: string('atelier'), quotaCards: { integerValue: '2500' }, quotaMode: string('mois'),
+  quotaId: string('offre-202612010000'), suspended: { booleanValue: false },
+  offerEndsAt: { timestampValue: new Date(Date.now() + 365 * 864e5).toISOString() },
 });
 for (const [username, role] of Object.entries(ACCOUNTS)) {
   const uid = await account(`${username}@${ORG}.cardmanager.internal`);

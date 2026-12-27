@@ -3,6 +3,7 @@ import 'package:firebase_auth/firebase_auth.dart' show FirebaseAuth;
 
 import 'account_identity.dart';
 import 'auth_service.dart';
+import 'offer.dart';
 import 'org_paths.dart';
 import 'role_policy.dart';
 
@@ -72,10 +73,38 @@ class OrganisationService {
     await _write((tx) => tx.delete(ref));
   }
 
+  /// Offre et sa trace, à écrire dans la même transaction (règles : offerOk).
+  Map<String, dynamic> _offer(Transaction tx, String orgId, Offer offer) {
+    final event = OrgPaths(orgId).offerEvents.doc();
+    tx.set(event, {
+      ...offer.toMap(),
+      'byUid': FirebaseAuth.instance.currentUser?.uid,
+      'createdAt': FieldValue.serverTimestamp(),
+    });
+    return {...offer.toMap(), 'offerEventId': event.id};
+  }
+
+  /// Super-admin : change l'offre, sa fin, son volume, ou suspend.
+  Future<void> setOffer(String orgId, Offer offer) => _write(
+    (tx) => tx.update(OrgPaths(orgId).organisation, {
+      ..._offer(tx, orgId, offer),
+      'updatedAt': FieldValue.serverTimestamp(),
+    }),
+  );
+
+  /// Cartes sorties sur la période en cours de [offer].
+  Future<int> usedCards(String orgId, Offer offer) async {
+    final usage = await OrgPaths(orgId).usage
+        .doc(offer.usageId(DateTime.now()))
+        .get(const GetOptions(source: Source.server));
+    return (usage.data()?['exported'] as num? ?? 0).toInt();
+  }
+
   /// Super-admin : crée l'organisation et l'invitation de son premier admin.
   Future<InviteCode> create({
     required String orgId,
     required String name,
+    required OfferPlan plan,
   }) async {
     if (!isOrgIdValid(orgId) || name.trim().isEmpty) {
       throw const OrganisationException('Nom ou identifiant invalide.');
@@ -99,6 +128,7 @@ class OrganisationService {
     await _write((tx) {
       tx.set(OrgPaths(orgId).organisation, {
         'name': name.trim(),
+        ..._offer(tx, orgId, Offer.start(plan, DateTime.now())),
         'createdAt': FieldValue.serverTimestamp(),
         'updatedAt': FieldValue.serverTimestamp(),
       });

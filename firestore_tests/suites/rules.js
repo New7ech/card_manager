@@ -7,7 +7,7 @@ const { describe, test, before, after, beforeEach } = require('node:test');
 const { assertFails, assertSucceeds } = require('@firebase/rules-unit-testing');
 const firebase = require('firebase/compat/app');
 require('firebase/compat/firestore');
-const { adminAction, JOURNAL_END } = require('../lot_client');
+const { offer, adminAction, JOURNAL_END } = require('../lot_client');
 
 const { FieldValue, Timestamp } = firebase.firestore;
 
@@ -44,7 +44,7 @@ after(async () => {
 beforeEach(async () => {
   await env.clearFirestore();
   await env.withSecurityRulesDisabled(async (ctx) => {
-    await ctx.firestore().doc('orgs/org-a').set({ name: 'A' });
+    await ctx.firestore().doc('orgs/org-a').set({ name: 'A', ...offer() });
     const fs = layout.scope(ctx.firestore());
     for (const [uid, profile] of Object.entries(PROFILES)) {
       await fs.doc(`users/${uid}`).set({
@@ -82,13 +82,13 @@ describe('users : lecture', () => {
   test('un non-admin ne lit pas le profil des autres', async () => {
     for (const uid of ['user1', 'imp1', 'sansRole', 'roleInconnu']) {
       await assertFails(db(uid).doc('users/admin1').get());
-      await assertFails(db(uid).collection('users').get());
+      await assertFails(db(uid).collection('users').limit(500).get());
     }
   });
 
   test('un admin actif liste les utilisateurs, pas un admin bloque', async () => {
-    await assertSucceeds(db('admin1').collection('users').get());
-    await assertFails(db('adminBloque').collection('users').get());
+    await assertSucceeds(db('admin1').collection('users').limit(500).get());
+    await assertFails(db('adminBloque').collection('users').limit(500).get());
   });
 
   test('un visiteur non connecte ne lit rien', async () => {
@@ -172,7 +172,7 @@ describe('actions admin : jamais sans trace', () => {
   test('une trace ne sert pas deux fois', async () => {
     await assertSucceeds(act('user1', 'Blocage', { status: 'blocked' }));
     await assertSucceeds(act('user1', 'Deblocage', { status: 'active' }));
-    const log = (await db('admin1').collection('activity_feed').where('action', '==', 'Blocage').get()).docs[0];
+    const log = (await db('admin1').collection('activity_feed').where('action', '==', 'Blocage').limit(500).get()).docs[0];
     await assertFails(
       db('admin1').doc('users/user1').update({ status: 'blocked', adminLogId: log.id }));
   });
@@ -306,9 +306,9 @@ describe('activity_feed', () => {
   });
 
   test('lecture du flux reservee aux admins actifs', async () => {
-    await assertSucceeds(db('admin1').collection('activity_feed').get());
-    await assertFails(db('user1').collection('activity_feed').get());
-    await assertFails(db('adminBloque').collection('activity_feed').get());
+    await assertSucceeds(db('admin1').collection('activity_feed').limit(500).get());
+    await assertFails(db('user1').collection('activity_feed').limit(500).get());
+    await assertFails(db('adminBloque').collection('activity_feed').limit(500).get());
   });
 });
 
@@ -327,8 +327,8 @@ describe('cards : historique central', () => {
   });
 
   test("seul un admin liste l'historique", async () => {
-    await assertSucceeds(db('admin1').collection('cards').get());
-    await assertFails(db('user1').collection('cards').get());
+    await assertSucceeds(db('admin1').collection('cards').limit(500).get());
+    await assertFails(db('user1').collection('cards').limit(500).get());
   });
 
   test('aucune ecriture directe hors confirmation de lot, meme admin', async () => {
@@ -351,9 +351,9 @@ describe("lots et journaux d'impression", () => {
 
   test('un user ne liste que ses propres lots', async () => {
     await assertSucceeds(
-      db('user1').collection('batches').where('ownerUid', '==', 'user1').get(),
+      db('user1').collection('batches').where('ownerUid', '==', 'user1').limit(500).get(),
     );
-    await assertFails(db('user1').collection('batches').get());
+    await assertFails(db('user1').collection('batches').limit(500).get());
   });
 
   test('aucun saut d\'etat ni lot mal forme ni suppression recente', async () => {

@@ -38,6 +38,8 @@ class OrganisationExport {
       'duplication_events': org.duplicationEvents,
       'reports': org.reports,
       'activity_feed': org.activityFeed,
+      'usage': org.usage,
+      'offer_events': org.offerEvents,
     };
     for (final MapEntry(key: name, value: collection) in collections.entries) {
       final documents = <Map<String, dynamic>>[];

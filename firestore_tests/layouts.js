@@ -19,6 +19,7 @@ const initialize = (rules) =>
 function scopeTo(orgId, store) {
   const full = (p) => `orgs/${orgId}/${p.replace(/^users(?=\/|$)/, 'members')}`;
   return {
+    org: store.doc(`orgs/${orgId}`),
     doc: (p) => store.doc(full(p)),
     collection: (p) => store.collection(full(p)),
     runTransaction: (fn) => store.runTransaction(fn),

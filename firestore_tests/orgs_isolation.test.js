@@ -8,7 +8,7 @@ const { describe, test } = require('node:test');
 const assert = require('node:assert/strict');
 const firebase = require('firebase/compat/app');
 const { readRules, initialize, scopeTo } = require('./layouts');
-const { ST, key, newBatchId, batchDoc, newCards, confirmChunk, recordExport, JOURNAL_END, CARD_END } = require('./lot_client');
+const { ST, key, newBatchId, batchDoc, newCards, confirmChunk, recordExport, offer, usageIdOf, JOURNAL_END, CARD_END } = require('./lot_client');
 
 const { Timestamp } = firebase.firestore;
 const RULES = readRules('firestore.rules');
@@ -54,7 +54,9 @@ async function seed(env) {
     for (const [orgId, members] of Object.entries(MEMBERS)) {
       const org = scopeTo(orgId, store);
       const op = orgId === 'org-a' ? 'opA' : 'opB';
-      await store.doc(`orgs/${orgId}`).set({ name: orgId, createdAt: old(), updatedAt: old() });
+      await store.doc(`orgs/${orgId}`).set({ name: orgId, createdAt: old(), updatedAt: old(), ...offer() });
+      await org.doc(`usage/${usageIdOf(offer())}`).set({ exported: 3, updatedAt: old() });
+      await org.doc('offer_events/vieux').set({ ...offer(), byUid: 'plateforme', createdAt: old() });
       for (const [uid, [role, status]] of Object.entries(members)) {
         await store.doc(`users/${uid}`).set({ orgId, createdAt: old() });
         await org.doc(`members/${uid}`).set({ uid, username: uid.toLowerCase(), role, status });
@@ -177,6 +179,20 @@ const COLLECTIONS = {
     update: (uid) => ({ seenBy: [uid ?? 'x'] }),
     mine: 'ownerUid',
   },
+  usage: {
+    existing: usageIdOf(offer()),
+    create: () => ['offre-202612010000', {
+      exported: 1, lastBatchId: LOT, lastExportId: 'x', updatedAt: ST(),
+    }],
+    update: { exported: 0, updatedAt: ST() },
+    mine: 'lastBatchId',
+  },
+  offer_events: {
+    existing: 'vieux',
+    create: (uid) => ['nouveau', { ...offer(), byUid: uid ?? 'x', createdAt: ST() }],
+    update: { suspended: true },
+    mine: 'byUid',
+  },
   activity_feed: {
     existing: 'vieux',
     create: (uid) => ['nouveau', {
@@ -220,9 +236,9 @@ async function accessTo(env, uid) {
     const [newId, data] = c.create(uid);
     await check(`${name}.get`, () => org.doc(`${name}/${c.existing}`).get());
     await check(`${name}.get inexistant`, () => org.doc(`${name}/INEXISTANT`).get());
-    await check(`${name}.list`, () => org.collection(name).get());
+    await check(`${name}.list`, () => org.collection(name).limit(500).get());
     await check(`${name}.list filtree`, () =>
-      org.collection(name).where(c.mine, '==', uid ?? 'x').get());
+      org.collection(name).where(c.mine, '==', uid ?? 'x').limit(500).get());
     await check(`${name}.create`, () => org.doc(`${name}/${newId}`).set(data));
     await check(`${name}.update`, () => org.doc(`${name}/${c.existing}`).update(values(c.update)));
     await check(`${name}.delete`, () => org.doc(`${name}/${c.existing}`).delete());
@@ -245,7 +261,10 @@ async function withRules(rules, body) {
 // connaître le code ; elle ne contient aucune donnée personnelle.
 const INVITE_READ = ['invitations.get', 'invitations.get inexistant'];
 const EXPECTED = {
-  'super-admin': ['orgs.get', 'orgs.update', ...INVITE_READ, 'invitations.create'],
+  // Facturation : offre et nombre de cartes sorties, sans numéro ni nom.
+  'super-admin': ['orgs.get', 'orgs.update', ...INVITE_READ, 'invitations.create',
+    'usage.get', 'usage.get inexistant', 'usage.list', 'usage.list filtree',
+    'offer_events.get', 'offer_events.get inexistant', 'offer_events.list', 'offer_events.list filtree'],
   anonyme: [],
 };
 
@@ -268,7 +287,8 @@ describe('isolation : acces exterieurs a A', () => {
       for (const name of ['orgs.update', 'orgs.delete', 'cards.create', 'cards.update', 'cards.delete',
         'print_events.delete', 'batches.delete', 'reports.delete', 'activity_feed.delete',
         'export_events.create', 'export_events.delete', 'student_images.delete',
-        'print_events.create', 'print_events.update', 'members.delete']) {
+        'usage.create', 'usage.update', 'usage.delete', 'offer_events.create', 'offer_events.update',
+        'offer_events.delete', 'print_events.create', 'print_events.update', 'members.delete']) {
         assert.ok(!found.includes(name), `${name} interdit`);
       }
     }));
@@ -358,8 +378,8 @@ describe('isolation : references et requetes croisees', () => {
             await allowed(() => store.collectionGroup(name).where(c.mine, '==', uid ?? 'x').get()),
             false, `${uid} ${name} filtree`);
         }
-        assert.equal(await allowed(() => store.collection('users').get()), false);
-        assert.equal(await allowed(() => store.collection('platform_admins').get()), false);
+        assert.equal(await allowed(() => store.collection('users').limit(500).get()), false);
+        assert.equal(await allowed(() => store.collection('platform_admins').limit(500).get()), false);
       }
     }));
 
