@@ -72,7 +72,13 @@ vérifier manuellement :
   passe oublié et la déconnexion ;
 - le classement de plusieurs cartes et l'ouverture du PDF A4 généré ;
 - la détection et le déplacement des doublons ;
-- la duplication d'une carte avec différents nombres de copies ;
+- la duplication d'une carte de visite avec un motif, et son refus pour une carte
+  d'étudiant déjà passée dans un lot ou dont l'identifiant est lu (Android) ;
+- l'annulation d'un lot après « Enregistrer » : motif exigé, lot visible dans
+  l'onglet admin « Contrôle » ;
+- une réimpression quand l'approbation est activée : PDF bloqué, puis approuvée
+  par un autre admin ;
+- un numéro saisi différent du numéro lu : alerte sur la carte ;
 - la lecture OCR d'un PDF lisible et le signalement des cartes non reconnues ;
 - l'affichage des statistiques dans le panneau administrateur ;
 - le blocage d'un compte de test et sa déconnexion automatique.

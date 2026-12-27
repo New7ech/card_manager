@@ -81,6 +81,7 @@ void main() {
       BatchStatus.pdfPrepare,
       pdfSha256: 'a' * 64,
     );
+    await service.recordExport(id, channel: 'partage');
     await service.transition(
       id,
       BatchStatus.pdfPrepare,
@@ -282,6 +283,83 @@ void main() {
     });
   });
 
+  group('contournements fermes', () {
+    Matcher refused(String text) => throwsA(
+      isA<BatchException>().having((e) => e.message, 'message', contains(text)),
+    );
+
+    test('annulation apres une sortie : motif obligatoire', () async {
+      final id = await readyLot(_draft(['ETU-0001']));
+      Future<void> cancel(String? reason) => service.transition(
+        id,
+        BatchStatus.envoyeImprimerie,
+        BatchStatus.annule,
+        reason: reason,
+      );
+      await expectLater(cancel(null), refused('motif'));
+      await expectLater(cancel('   '), refused('motif'));
+      await cancel('Planche ratee');
+      expect(backend.batches[id]!['cancelReason'], 'Planche ratee');
+    });
+
+    test('sortie du PDF hors ligne : refusee', () async {
+      final id = await readyLot(_draft(['ETU-0001']));
+      backend.offline = true;
+      await expectLater(
+        service.recordExport(id, channel: 'copie'),
+        refused('Connexion requise'),
+      );
+      expect(backend.exports, hasLength(1));
+    });
+
+    test("carte de visite : carte d'etudiant connue ou lue refusee", () async {
+      final draft = _draft(['ETU-0001'])..setFingerprint(0, 'ab' * 32);
+      await service.submit(draft);
+      AuthService.instance.setCurrentUserForTest(_user('imprimerie'));
+      Future<void> duplicate(String fp, String reason, {bool read = false}) =>
+          service.recordDuplication(
+            copies: 30,
+            fingerprint: fp,
+            reason: reason,
+            studentCardRead: read,
+          );
+      await expectLater(
+        duplicate('AB' * 16, 'Commande'),
+        refused("carte d'etudiant"),
+      );
+      await expectLater(
+        duplicate('CD' * 16, 'Commande', read: true),
+        refused("carte d'etudiant"),
+      );
+      await expectLater(duplicate('CD' * 16, ' '), refused('Motif'));
+      expect(backend.duplications, isEmpty);
+      await duplicate('CD' * 16, 'Commande');
+      expect(backend.duplications, [30]);
+    });
+
+    test('approbation : une decision ne vaut que pour son motif', () async {
+      backend.approvalRequired = true;
+      final id = await service.submit(
+        _draft(['ETU-0001', 'ETU-0002'], printed: {'ETU-0002'}),
+      );
+      final key = _key('ETU-0002');
+      expect((await service.fetchApproval(id)).pending, [key]);
+      final batch = backend.batches[id]!;
+      batch['refusals'] = {
+        key: {'reason': 'Carte perdue', 'note': 'Deja remise'},
+      };
+      expect((await service.fetchApproval(id)).refused, {key: 'Deja remise'});
+      batch
+        ..['refusals'] = <String, dynamic>{}
+        ..['approvals'] = {key: 'Carte perdue'};
+      expect((await service.fetchApproval(id)).isBlocked, isFalse);
+      batch['reasons'] = {key: 'Autre motif'};
+      expect((await service.fetchApproval(id)).pending, [key]);
+      backend.approvalRequired = false;
+      expect((await service.fetchApproval(id)).isBlocked, isFalse);
+    });
+  });
+
   group('roles et rapports', () {
     test(
       'imprimerie : pas de lot etudiant ; user : pas de duplication',
@@ -291,12 +369,14 @@ void main() {
           service.submit(_draft(['ETU-0001'])),
           throwsA(isA<AccessDeniedException>()),
         );
-        await service.recordDuplication(5);
-        AuthService.instance.setCurrentUserForTest(_user('user'));
-        await expectLater(
-          service.recordDuplication(5),
-          throwsA(isA<AccessDeniedException>()),
+        Future<void> duplicate() => service.recordDuplication(
+          copies: 5,
+          fingerprint: 'AB' * 16,
+          reason: 'Commande client',
         );
+        await duplicate();
+        AuthService.instance.setCurrentUserForTest(_user('user'));
+        await expectLater(duplicate(), throwsA(isA<AccessDeniedException>()));
         expect(backend.duplications, [5]);
       },
     );
@@ -313,6 +393,7 @@ void main() {
         other,
         BatchStatus.envoyeImprimerie,
         BatchStatus.annule,
+        reason: 'Planche ratee',
       );
       expect(backend.batches[other]!['status'], 'annule');
     });

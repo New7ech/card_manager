@@ -8,7 +8,7 @@ const { describe, test } = require('node:test');
 const assert = require('node:assert/strict');
 const firebase = require('firebase/compat/app');
 const { readRules, initialize, scopeTo } = require('./layouts');
-const { ST, key, newBatchId, batchDoc, newCards, confirmChunk } = require('./lot_client');
+const { ST, key, newBatchId, batchDoc, newCards, confirmChunk, recordExport } = require('./lot_client');
 
 const { Timestamp } = firebase.firestore;
 const RULES = readRules('firestore.rules');
@@ -63,8 +63,11 @@ async function seed(env) {
       await org.doc(`batches/${LOT}`).set({
         ...batchDoc(op, op.toLowerCase(), newCards('ETU-0001')),
         status: 'envoye_imprimerie',
+        pdfSha256: 'a'.repeat(64),
         updatedAt: old(),
       });
+      await org.doc('export_events/vieux').set({ operatorUid: op, batchId: LOT, createdAt: old() });
+      await org.doc(`student_images/${'0'.repeat(32)}`).set({ batchId: LOT, createdAt: old() });
       await org.doc(`cards/${key('ETU-0001')}`).set({
         idType: 'matricule', printCount: 1, firstPrintedAt: old(), lastPrintedAt: old(),
         lastPrintedByUid: op, lastPrintedByName: op.toLowerCase(), lastBatchId: 'x', hasOperator: true,
@@ -144,9 +147,25 @@ const COLLECTIONS = {
     existing: 'vieux',
     create: (uid) => ['nouveau', {
       operatorUid: uid ?? 'x', operatorName: nameOf(uid), copies: 2, createdAt: ST(),
+      fingerprint: 'AB'.repeat(16), reason: 'Commande client',
     }],
     update: { copies: 1 },
     mine: 'operatorUid',
+  },
+  export_events: {
+    existing: 'vieux',
+    create: (uid) => ['nouveau', {
+      batchId: LOT, operatorUid: uid ?? 'x', operatorName: nameOf(uid), channel: 'partage',
+      cardCount: 1, pdfSha256: 'a'.repeat(64), createdAt: ST(),
+    }],
+    update: { channel: 'copie' },
+    mine: 'operatorUid',
+  },
+  student_images: {
+    existing: '0'.repeat(32),
+    create: () => ['1'.repeat(32), { batchId: LOT, createdAt: ST() }],
+    update: { createdAt: ST() },
+    mine: 'batchId',
   },
   reports: {
     existing: 'vieux',
@@ -206,6 +225,7 @@ async function accessTo(env, uid) {
     await check(`${name}.update`, () => org.doc(`${name}/${c.existing}`).update(values(c.update)));
     await check(`${name}.delete`, () => org.doc(`${name}/${c.existing}`).delete());
   }
+  await check('sortie du lot de A', () => recordExport(org, uid ?? 'x', LOT));
   await check('confirmation du lot de A', () => confirmChunk(org, uid ?? 'x', LOT));
   return found;
 }
@@ -239,11 +259,13 @@ describe('isolation : acces exterieurs a A', () => {
     withRules(RULES, async (env) => {
       const found = await accessTo(env, 'adminA');
       for (const name of ['orgs.get', 'members.list', 'invitations.create', 'batches.create',
-        'batches.update', 'cards.list', 'cards.update', 'print_events.delete',
+        'batches.update', 'cards.list', 'export_events.list',
         'duplication_events.create', 'reports.update', 'activity_feed.create']) {
         assert.ok(found.includes(name), `${name} attendu : ${found}`);
       }
-      for (const name of ['orgs.update', 'orgs.delete', 'cards.create', 'cards.delete',
+      for (const name of ['orgs.update', 'orgs.delete', 'cards.create', 'cards.update', 'cards.delete',
+        'print_events.delete', 'batches.delete', 'reports.delete', 'activity_feed.delete',
+        'export_events.create', 'export_events.delete', 'student_images.delete',
         'print_events.create', 'print_events.update', 'members.delete']) {
         assert.ok(!found.includes(name), `${name} interdit`);
       }
@@ -280,6 +302,7 @@ describe('isolation : references et requetes croisees', () => {
       await opB.doc(`batches/${id}`).update({
         status: 'pdf_prepare', pdfSha256: 'a'.repeat(64), updatedAt: ST(),
       });
+      await recordExport(opB, 'opB', id);
       await opB.doc(`batches/${id}`).update({ status: 'envoye_imprimerie', updatedAt: ST() });
       assert.equal(await confirmChunk(opB, 'opB', id), true);
       const inA = await scopeTo('org-a', client(env, 'opA')).doc(`cards/${key('ETU-5000')}`).get();

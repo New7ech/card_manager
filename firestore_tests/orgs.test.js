@@ -184,8 +184,8 @@ describe('arrivee d\'un membre', () => {
   });
 
   test('un membre bloque ne revient pas avec un nouveau code', async () => {
-    await assertSucceeds(
-      db('adminA').doc('orgs/org-a/members/opA').update({ status: 'blocked', updatedAt: ST() }));
+    await env.withSecurityRulesDisabled((ctx) =>
+      ctx.firestore().doc('orgs/org-a/members/opA').update({ status: 'blocked' }));
     await assertFails(join('opA'));
   });
 });

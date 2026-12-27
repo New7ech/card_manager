@@ -129,11 +129,34 @@ void main() {
       expect(draft.decide(0, CardDecision.reimprimer, reason: 'x'), isNotNull);
     });
 
-    test('attente d\'approbation : bloquant', () {
-      final draft = _draftWith(['ETU-0002']);
-      draft.applyHistory({_key('ETU-0002'): _deja}, DateTime(2026, 10, 4));
-      draft.decide(0, CardDecision.attenteApprobation);
-      expect(draft.canProceed, isFalse);
+    test('numero saisi different du numero lu : signale, historique du '
+        'numero lu verifie aussi', () {
+      const read = DetectedCard(
+        issuer: 'UJKZ',
+        period: '2026-2027',
+        ine: 'N04811420262',
+      );
+      final draft = _draftWith(['ETU-0009'])..setDetected(0, read);
+      final card = draft.cards.single;
+      final readKey = read.identifier!.key;
+      expect(card.replacedReading, read.identifier!.value);
+      expect(draft.keysToCheck, [_key('ETU-0009'), readKey]);
+
+      // Sans réponse pour le numéro lu : rien n'est déclaré inédit.
+      draft.applyHistory({_key('ETU-0009'): null}, DateTime(2026, 10, 4));
+      expect(card.historyStatus, HistoryStatus.nonVerifie);
+      draft.applyHistory({
+        _key('ETU-0009'): null,
+        readKey: _deja,
+      }, DateTime(2026, 10, 4));
+      expect(card.historyStatus, HistoryStatus.dejaImprimee);
+
+      // Le numéro lu recopié à la main n'est pas un écart.
+      draft.setIdentifier(0, 'N04811420262');
+      expect(card.replacedReading, isNull);
+      draft.setIdentifier(0, '');
+      expect(card.replacedReading, isNull);
+      expect(draft.keysToCheck, [readKey]);
     });
 
     test('corriger un identifiant invalide le controle de la carte', () {

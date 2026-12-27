@@ -38,6 +38,8 @@ class OrgPaths {
   JsonCollection get batches => organisation.collection('batches');
   JsonCollection get cards => organisation.collection('cards');
   JsonCollection get printEvents => organisation.collection('print_events');
+  JsonCollection get exportEvents => organisation.collection('export_events');
+  JsonCollection get studentImages => organisation.collection('student_images');
   JsonCollection get duplicationEvents =>
       organisation.collection('duplication_events');
   JsonCollection get reports => organisation.collection('reports');

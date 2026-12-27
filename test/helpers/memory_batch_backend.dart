@@ -18,6 +18,11 @@ class MemoryBatchBackend implements BatchBackend {
   final Map<String, int> cards = {};
   final Set<String> reports = {};
   final List<int> duplications = [];
+  final Set<String> studentImages = {};
+  final List<({String batchId, String channel})> exports = [];
+
+  /// Option de l'organisation : réimpressions à approuver.
+  bool approvalRequired = false;
   final List<String> calls = [];
 
   void _network() {
@@ -38,6 +43,7 @@ class MemoryBatchBackend implements BatchBackend {
     required String ownerUid,
     required String ownerName,
     required Map<String, dynamic> content,
+    List<String> fingerprints = const [],
   }) async {
     _network();
     calls.add('submit');
@@ -53,7 +59,37 @@ class MemoryBatchBackend implements BatchBackend {
       'status': 'controle',
       'confirmedKeys': existing?['confirmedKeys'] ?? <String>[],
     };
+    studentImages.addAll(fingerprints);
     _response();
+  }
+
+  @override
+  Future<void> recordExport(
+    String batchId, {
+    required String channel,
+    required String uid,
+    required String username,
+  }) async {
+    _network();
+    calls.add('recordExport:$channel');
+    exports.add((batchId: batchId, channel: channel));
+    final b = batches[batchId]!;
+    b['exportCount'] = (b['exportCount'] as int? ?? 0) + 1;
+    _response();
+  }
+
+  @override
+  Future<ReprintApproval> readApproval(String batchId) async {
+    _network();
+    return approvalRequired
+        ? ReprintApproval.of(batches[batchId]!)
+        : const ReprintApproval();
+  }
+
+  @override
+  Future<bool> isStudentImage(String fingerprint) async {
+    _network();
+    return studentImages.contains(fingerprint);
   }
 
   @override
@@ -68,6 +104,11 @@ class MemoryBatchBackend implements BatchBackend {
     final batch = batches[batchId];
     if (batch?['status'] != from.value) {
       throw const BatchException("Le lot a change d'etat sur le serveur.");
+    }
+    if (to == BatchStatus.annule &&
+        (batch!['exportCount'] as int? ?? 0) > 0 &&
+        '${extra['cancelReason'] ?? ''}'.trim().length < 3) {
+      throw const BatchException(cancelReasonRequired);
     }
     batch!
       ..addAll(extra)
@@ -166,6 +207,8 @@ class MemoryBatchBackend implements BatchBackend {
   @override
   Future<void> recordDuplication({
     required int copies,
+    required String fingerprint,
+    required String reason,
     required String uid,
     required String username,
   }) async {

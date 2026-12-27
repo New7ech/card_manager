@@ -7,6 +7,7 @@ const { describe, test, before, after, beforeEach } = require('node:test');
 const { assertFails, assertSucceeds } = require('@firebase/rules-unit-testing');
 const firebase = require('firebase/compat/app');
 require('firebase/compat/firestore');
+const { adminAction } = require('../lot_client');
 
 const { FieldValue, Timestamp } = firebase.firestore;
 
@@ -27,6 +28,10 @@ let env;
 
 const db = (uid) =>
   layout.scope((uid ? env.authenticatedContext(uid) : env.unauthenticatedContext()).firestore());
+
+/** Action de admin1 sur un membre, avec sa trace. */
+const act = (target, action, data, logPatch) =>
+  adminAction(db('admin1'), 'admin1', 'admin_un', `users/${target}`, action, target, data, logPatch);
 
 before(async () => {
   env = await layout.initialize();
@@ -100,13 +105,13 @@ describe('users : role (attribue par un admin, jamais par soi-meme)', () => {
 
   test("un admin attribue l'un des trois roles a un autre compte", async () => {
     for (const role of ['imprimerie', 'admin', 'user']) {
-      await assertSucceeds(db('admin1').doc('users/sansRole').update({ role }));
+      await assertSucceeds(act('sansRole', 'Modif Role', { role }));
     }
   });
 
   test('un admin ne modifie pas son propre role, ni un role inconnu', async () => {
-    await assertFails(db('admin1').doc('users/admin1').update({ role: 'user' }));
-    await assertFails(db('admin1').doc('users/user1').update({ role: 'superadmin' }));
+    await assertFails(act('admin1', 'Modif Role', { role: 'user' }));
+    await assertFails(act('user1', 'Modif Role', { role: 'superadmin' }));
   });
 
   test('un admin bloque ou un non-admin ne change aucun role', async () => {
@@ -119,11 +124,11 @@ describe('users : role (attribue par un admin, jamais par soi-meme)', () => {
 
 describe('users : statut', () => {
   test('un admin bloque un autre compte', async () => {
-    await assertSucceeds(db('admin1').doc('users/user1').update({ status: 'blocked' }));
+    await assertSucceeds(act('user1', 'Blocage', { status: 'blocked' }));
   });
 
   test('un admin ne se bloque pas lui-meme', async () => {
-    await assertFails(db('admin1').doc('users/admin1').update({ status: 'blocked' }));
+    await assertFails(act('admin1', 'Blocage', { status: 'blocked' }));
   });
 
   test('un statut inconnu est refuse', async () => {
@@ -144,6 +149,31 @@ describe('users : statut', () => {
   test('aucune suppression physique de profil', async () => {
     await assertFails(db('admin1').doc('users/user1').delete());
     await assertFails(db('user1').doc('users/user1').delete());
+  });
+});
+
+describe('actions admin : jamais sans trace', () => {
+  test('changement sans trace refuse', async () => {
+    const user = db('admin1').doc('users/user1');
+    await assertFails(user.update({ status: 'blocked' }));
+    await assertFails(user.update({ role: 'admin' }));
+    await assertFails(user.update({ 'stats.ocr': 0 }));
+    await assertFails(user.update({ status: 'blocked', adminLogId: 'inexistant' }));
+    await assertFails(user.update({ status: 'blocked', adminLogId: 'existant' }));
+  });
+
+  test('trace d\'une autre action ou d\'un autre compte refusee', async () => {
+    await assertFails(act('user1', 'Deblocage', { status: 'blocked' }));
+    await assertFails(act('user1', 'Blocage', { status: 'blocked' }, { refId: 'user2' }));
+    await assertFails(act('user1', 'Blocage', { status: 'blocked', role: 'admin' }));
+  });
+
+  test('une trace ne sert pas deux fois', async () => {
+    await assertSucceeds(act('user1', 'Blocage', { status: 'blocked' }));
+    await assertSucceeds(act('user1', 'Deblocage', { status: 'active' }));
+    const log = (await db('admin1').collection('activity_feed').where('action', '==', 'Blocage').get()).docs[0];
+    await assertFails(
+      db('admin1').doc('users/user1').update({ status: 'blocked', adminLogId: log.id }));
   });
 });
 
@@ -194,7 +224,7 @@ describe('users : compteurs', () => {
 
   test('un admin remet a zero les compteurs d\'un autre, sans pouvoir les augmenter', async () => {
     await assertSucceeds(
-      db('admin1').doc('users/user1').update({
+      act('user1', 'Reinitialisation Stats', {
         'stats.classement': 0,
         'stats.duplication': 0,
         'stats.ocr': 0,
@@ -202,9 +232,9 @@ describe('users : compteurs', () => {
         'stats.reimpressions': 0,
       }),
     );
-    await assertFails(db('admin1').doc('users/user2').update({ 'stats.classement': 500 }));
+    await assertFails(act('user2', 'Reinitialisation Stats', { 'stats.classement': 500 }));
     await assertFails(
-      db('admin1').doc('users/user2').update({ 'stats.impressionsConfirmees': 500 }),
+      act('user2', 'Reinitialisation Stats', { 'stats.impressionsConfirmees': 500 }),
     );
   });
 });

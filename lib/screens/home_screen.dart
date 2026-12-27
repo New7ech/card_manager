@@ -14,10 +14,13 @@ import '../core/services/hash_service.dart';
 import '../core/services/pdf_service.dart';
 import '../core/services/auth_service.dart';
 import '../core/services/batch_service.dart';
+import '../core/services/card_identifier.dart';
+import '../core/services/card_text_reader.dart';
 import '../core/services/database_service.dart';
 import '../core/services/role_policy.dart';
 import '../core/services/student_draft_store.dart';
 import 'admin_screen.dart';
+import 'duplication_dialog.dart';
 import 'my_account_screen.dart';
 import 'my_batches_screen.dart';
 import 'role_guard.dart';
@@ -413,16 +416,24 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
 
   Future<void> _handleDupliquer() async {
     if (!_ensureAllowed(AppAction.classerCarteVisite)) return;
-    final int? count = await _askCopyCount();
-    if (count == null) return;
+    final request = await askDuplication(context);
+    if (request == null) return;
+    final count = request.copies;
 
     final files = await _pickImages(singleOnly: true);
     if (files == null) return;
 
     // Traçage dans Firestore AVANT génération : sans connexion, pas de PDF.
     try {
-      _setLoading(true, 'Enregistrement de la duplication...');
-      await BatchService.instance.recordDuplication(count);
+      _setLoading(true, 'Contrôle et enregistrement de la duplication...');
+      final hash = await HashService.calculateSha256(files.first);
+      final read = await CardTextReader.read(files.first.path);
+      await BatchService.instance.recordDuplication(
+        copies: count,
+        fingerprint: CardIdentifier.fromFingerprint(hash).value,
+        reason: request.reason,
+        studentCardRead: read != null,
+      );
     } on BatchException catch (e) {
       _setLoading(false);
       _showSnackBar(e.message);
@@ -430,6 +441,11 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
     } on AccessDeniedException catch (e) {
       _setLoading(false);
       _showSnackBar(e.message);
+      return;
+    } catch (e) {
+      // Image illisible : rien n'est tracé, aucun PDF.
+      _setLoading(false);
+      _showSnackBar(_friendlyError(e));
       return;
     }
 
@@ -619,48 +635,6 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
             },
           ),
         ],
-      ),
-    );
-  }
-
-  Future<int?> _askCopyCount() {
-    int selectedCount = 10;
-    return showDialog<int>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, set) => AlertDialog(
-          title: const Text('Nombre de copies'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                '$selectedCount copies',
-                style: const TextStyle(
-                  fontSize: 26,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-              Slider(
-                value: selectedCount.toDouble(),
-                min: 1,
-                max: 30,
-                divisions: 29,
-                label: '$selectedCount',
-                onChanged: (v) => set(() => selectedCount = v.round()),
-              ),
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('Annuler'),
-            ),
-            ElevatedButton(
-              onPressed: () => Navigator.pop(ctx, selectedCount),
-              child: const Text('Valider'),
-            ),
-          ],
-        ),
       ),
     );
   }

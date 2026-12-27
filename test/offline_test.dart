@@ -426,8 +426,19 @@ void main() {
       );
       await settle(tester);
 
-      // L'utilisateur annule la fenêtre : rien ne change.
+      // Hors ligne : la sortie ne peut pas être tracée, la fenêtre ne
+      // s'ouvre même pas.
+      picker.answer = '${tempDir.path}/interdit.pdf';
+      backend.offline = true;
       await tapAndSettle(tester, 'Enregistrer');
+      expect(picker.savedBytes, isNull);
+      backend.offline = false;
+      picker.answer = null;
+
+      // L'utilisateur annule la fenêtre : le lot ne change pas, mais la
+      // demande de sortie est déjà tracée.
+      await tapAndSettle(tester, 'Enregistrer');
+      expect(backend.exports, hasLength(1));
       expect(find.textContaining('Etat du lot : PDF prepare'), findsOneWidget);
       expect(backend.batches['lot-1']!['status'], 'pdf_prepare');
 

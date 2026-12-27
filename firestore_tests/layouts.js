@@ -22,6 +22,7 @@ function scopeTo(orgId, store) {
     doc: (p) => store.doc(full(p)),
     collection: (p) => store.collection(full(p)),
     runTransaction: (fn) => store.runTransaction(fn),
+    batch: () => store.batch(),
   };
 }
 

@@ -9,6 +9,7 @@ import 'package:card_manager/core/services/auth_service.dart';
 import 'package:card_manager/core/services/batch_service.dart';
 import 'package:card_manager/core/services/database_service.dart';
 import 'package:card_manager/core/services/print_history_service.dart';
+import 'package:card_manager/screens/duplication_dialog.dart';
 import 'package:card_manager/screens/student_batch_screen.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
@@ -241,5 +242,60 @@ void main() {
     expect(tester.takeException(), isNull);
     expect(find.textContaining('Reimpression : Carte perdue'), findsOneWidget);
     expect(submitButton(tester).onPressed, isNotNull);
+  });
+
+  testWidgets("approbation exigee : pas de PDF, carte en attente affichee", (
+    tester,
+  ) async {
+    final history = PrintHistoryService.withReader((_) async => null);
+    final backend = MemoryBatchBackend()..approvalRequired = true;
+    await pumpScreen(tester, history, batches: BatchService(backend));
+    await enterMatricules(tester);
+    await tester.tap(find.text('Verifier'));
+    await tester.pump();
+    await tester.pump();
+    await tester.tap(find.text('Valider le lot'));
+    await tester.pumpAndSettle();
+    backend.batches.values.single['reasons'] = {
+      'matricule_ETU-0002': 'Carte perdue',
+    };
+
+    await tester.tap(find.text('Preparer le PDF'));
+    await tester.pumpAndSettle();
+
+    expect(
+      find.textContaining("En attente d'un administrateur : ETU-0002"),
+      findsOneWidget,
+    );
+    expect(find.textContaining('Etat du lot : Controle'), findsOneWidget);
+    expect(backend.batches.values.single['status'], 'controle');
+  });
+
+  testWidgets('carte de visite : motif obligatoire pour valider', (
+    tester,
+  ) async {
+    DuplicationRequest? request;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) => TextButton(
+            onPressed: () async => request = await askDuplication(context),
+            child: const Text('Ouvrir'),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Ouvrir'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Valider'));
+    await tester.pumpAndSettle();
+    expect(find.text('Nombre de copies'), findsOneWidget);
+
+    await tester.enterText(find.byType(TextField), 'Commande boutique');
+    await tester.pump();
+    await tester.tap(find.text('Valider'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(request, (copies: 10, reason: 'Commande boutique'));
   });
 }

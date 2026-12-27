@@ -65,7 +65,7 @@ lib/
 │   ├── batch_backend.dart       # BatchBackend / FirestoreBatchBackend — transactions Firestore des lots
 │   ├── batch_service.dart       # BatchService.instance — opérations de lot (rôles, transitions, confirmation par paquets)
 │   ├── report_text.dart         # buildBatchReport — texte des rapports (Dart pur)
-│   ├── retention_service.dart   # RetentionService — purge 4 mois lancée par l'app d'un admin
+│   ├── admin_actions.dart       # AdminActions — chaque action admin et sa trace dans une même transaction
 │   ├── database_service.dart    # DatabaseService.instance — logs/stats JSON locaux, ActivityLog
 │   ├── telegram_service.dart    # TelegramService.instance — purge du token local des anciennes versions
 │   ├── hash_service.dart        # Déduplication d'images par hash
@@ -82,6 +82,8 @@ lib/
 │   ├── student_batch_screen.dart # « Classer carte d'étudiant » : identification, historique, décisions, cycle du lot
 │   ├── my_batches_screen.dart   # « Mes lots en cours » : confirmer / reprendre / annuler un lot non terminé
 │   ├── conflict_reasons_dialog.dart # Motifs pour les cartes imprimées entre-temps (confirmation en cours)
+│   ├── admin_control_tab.dart   # Onglet admin « Contrôle » : réimpressions à approuver, sorties à vérifier
+│   ├── duplication_dialog.dart  # « Classer carte de visite » : copies et motif
 │   ├── admin_history_tab.dart   # Onglet admin « Historique » : impressions par carte / par opérateur
 │   ├── admin_reports_tab.dart   # Onglet admin « Rapports » : rapports d'audit et finaux, lecture, partage
 │   ├── traceability_notice.dart # Mention de transparence (icône « Traçabilité » du menu)
@@ -89,7 +91,7 @@ lib/
 └── main.dart           # Point d'entrée : init Firebase, routage via Firebase Auth et SessionGate,
                         # surveillance temps réel de orgs/{orgId}/members/{uid} (statut + rôle)
 firestore.rules         # Règles Firestore : SOURCE DE VÉRITÉ de toutes les garanties
-firestore.indexes.json  # Index composites (historique par carte/opérateur, purge des cartes)
+firestore.indexes.json  # Index composites (tableau de bord, historique par carte/opérateur, purge des cartes)
 firestore_tests/        # Tests des règles sur l'émulateur (dev uniquement)
 ```
 
@@ -153,7 +155,7 @@ l'application en service perdrait tout accès. `AppEnvironment.productionOpen` r
 la migration vers le nouveau projet Firebase (lot 1G) n'est pas faite.
 
 - Structure : `orgs/{orgId}/{members,usernames,invitations,batches,cards,print_events,`
-  `duplication_events,reports,activity_feed}`. `users/{uid}` ne garde que `orgId` et des dates.
+  `duplication_events,export_events,student_images,reports,activity_feed}`. `users/{uid}` ne garde que `orgId` et des dates.
 - Aucun `.collection(` ni chemin de document hors de `org_paths.dart` (`test/org_paths_test.dart`).
 - L'organisation vient du **chemin**, les droits de `orgs/{orgId}/members/{uid}`. Jamais de champ
   `orgId` à filtrer dans une requête, jamais de règle « collection group ».
@@ -196,14 +198,15 @@ la migration vers le nouveau projet Firebase (lot 1G) n'est pas faite.
   `idType`, `printCount`, `firstPrintedAt`, `lastPrintedAt`, `lastPrintedByUid`,
   `lastPrintedByName`, `lastBatchId`, `hasOperator` (repère de purge). Aucun nom d'étudiant.
   Lecture par clé pour `user`/`admin`, listing admin seul. **Écriture uniquement dans la
-  transaction de confirmation d'un lot** (règle `cardPrintOk`) ou purge de rétention par un admin.
+  transaction de confirmation d'un lot** (règle `cardPrintOk`) ; aucune suppression.
 - Avant tout PDF, `PrintHistoryService.fetch` lit l'historique avec `Source.server` : hors ligne
   ou en cas d'échec partiel, rien n'est déclaré « inédit » et la suite est bloquée.
 - `StudentBatchDraft.blockingIssues()` bloque tant qu'une carte : n'a pas d'identifiant valide
   (fichier illisible sans matricule, ou matricule saisi invalide), a
   un identifiant en double dans le lot, n'a pas été vérifiée, ou est déjà imprimée sans décision
-  (`retirer` ou `reimprimer` avec motif non vide). `attenteApprobation` est prévu pour un futur
-  circuit d'approbation admin et reste bloquant (et refusé à la validation).
+  (`retirer` ou `reimprimer` avec motif non vide).
+- **Numéro saisi différent du numéro lu** (`BatchCard.replacedReading`) : signalé sur la carte,
+  tracé dans le lot (`readValue`, `mismatchCount`), et l'historique du numéro lu est vérifié aussi.
 - La déduplication MD5 (`HashService`) n'écarte que les doublons exacts d'un même lot ; ce n'est pas
   une protection contre les réimpressions.
 
@@ -240,8 +243,21 @@ donc la lecture d'un document inexistant (`resource == null`), qui ne révèle r
   confirmation reprend. Un lot en « confirmation en cours » ne peut plus être annulé.
 - Le dernier paquet passe le lot en `impression_confirmee` **et crée le rapport d'audit**
   `reports/{batchId}_audit` dans la même transaction (exigé par les règles).
-- Journaux `print_events` et `duplication_events` en ajout seul : aucune modification ; suppression
-  par un admin seulement après 4 mois.
+- **Sortie du PDF** (« Enregistrer », copie, partage) : `BatchService.recordExport` écrit
+  `export_events/{id}` et met à jour le lot (`exportCount`, `exportedKeys`, `toReview: true`)
+  **avant** que le fichier quitte l'app ; hors ligne, il ne sort pas. Une fenêtre « Enregistrer
+  sous » annulée compte donc comme une sortie demandée. Sans sortie tracée, les règles refusent
+  « enregistré » et « envoyé ».
+- **Annuler après une sortie** exige un motif (3 caractères), admin compris.
+- `toReview` ne retombe à la confirmation que si toutes les cartes sorties sont confirmées, sans
+  écart de numéro ni motif ajouté après coup (`lateReasons`). Sinon un admin **autre que
+  l'opérateur** classe la sortie avec une note (`AdminActions.reviewExport`).
+- **Approbation des réimpressions** (option `reprintApproval` de l'organisation, désactivée par
+  défaut) : un admin autre que l'opérateur approuve ou refuse carte par carte
+  (`approvals` / `refusals`). Une décision ne vaut que pour le motif lu. Le PDF est bloqué tant
+  qu'une carte est en attente ou refusée ; l'opérateur peut la retirer et continuer.
+- Journaux (`print_events`, `export_events`, `duplication_events`, `activity_feed`, `reports`) et
+  lots en ajout seul : **aucune suppression, admin compris**.
 - Traçabilité du PDF : « Lot <id> - date - opérateur » est enregistré dans les **propriétés** du
   fichier (titre/sujet), jamais imprimé sur la planche ; l'empreinte SHA-256 du PDF est enregistrée
   dans le lot (`pdfSha256`).
@@ -264,7 +280,11 @@ donc la lecture d'un document inexistant (`resource == null`), qui ne révèle r
   elle ne peut qu'être copiée.
 - Un lot enregistré/envoyé peut être confirmé (ou repris) plus tard depuis « Mes lots en cours ».
 - « Classer carte de visite » appelle `BatchService.recordDuplication` **avant** de générer le PDF :
-  transaction `duplication_events` + `activity_feed` `'Duplication'` (refus hors ligne).
+  transaction `duplication_events` (copies, empreinte, motif) + `activity_feed` `'Duplication'`
+  (refus hors ligne). Refusé si l'image est connue comme carte d'étudiant
+  (`student_images/{empreinte}`, écrit à la validation d'un lot) ou si un identifiant d'étudiant
+  est lu sur la carte (Android seulement, contrôle fait par l'app). Limite : une image modifiée a
+  une autre empreinte.
 
 ## 📴 Hors ligne
 
@@ -294,13 +314,14 @@ Le journal local enregistre `'Classement'` (count = cartes confirmées) à la co
 Côté Firestore (`activity_feed`, champ optionnel `refId`), les règles n'acceptent que :
 `'Impression'` (lot confirmé référencé, `count` = `cardCount` du lot), `'Duplication'`
 (`count` = copies de l'événement référencé), `'OCR'` (`user`/`admin`), et les actions d'administration
-`'Blocage'`, `'Deblocage'`, `'Suppression'`, `'Reinitialisation Stats'`, `'Modif Role'` (admin,
-`count == null`, via `AuthService.logAdminActionToFirestore` ou la transaction de changement de
-rôle). Horodatage serveur obligatoire ; ajout seul.
+`'Blocage'`, `'Deblocage'`, `'Suppression'`, `'Reinitialisation Stats'`, `'Modif Role'`,
+`'Option Approbation'`, `'Approbation Reimpression'`, `'Refus Reimpression'`, `'Verification Sortie'` (admin,
+`count == null`, via `AdminActions` : l'action porte `adminLogId` et les règles exigent la trace
+dans la même transaction, sinon l'action échoue). Horodatage serveur obligatoire ; ajout seul.
 
 Le tableau de bord admin **calcule** les impressions confirmées, réimpressions, top classeurs et
-copies à partir des lots confirmés et de `duplication_events` (fenêtre des 4 derniers mois, du
-fait de la rétention) : aucun compteur modifiable par les appareils. `users/{uid}.stats` ne sert
+copies à partir des lots confirmés et de `duplication_events` (requêtes bornées aux 4
+derniers mois) : aucun compteur modifiable par les appareils. `users/{uid}.stats` ne sert
 plus qu'à l'OCR et aux anciens compteurs gelés (`stats.classement`, affiché « ancien compteur »).
 Un admin peut remettre a zero les champs `stats.*` d'un utilisateur ; cela ne supprime jamais
 l'historique.
@@ -330,26 +351,21 @@ dans `deja_imprimee`).
 - Contenu minimal : lot, opérateur (nom d'utilisateur), dates, statut, nombre de cartes,
   réimpressions (identifiant + motif), cartes retirées, motif d'annulation. Ni nom d'étudiant, ni
   photo, ni PDF ; les cartes inédites ne sont pas listées.
-- **Rétention (4 mois)** : `RetentionService.purgeExpiredOncePerSession`, lancé à l'ouverture du
-  panneau admin, supprime lots, `print_events`, `duplication_events`, `reports` et
-  `activity_feed` de plus de 121 jours, et efface l'opérateur et le lot des `cards` dont la
-  dernière impression a plus de 121 jours (un jour de marge sur l'horloge du téléphone). Les
-  règles n'autorisent ces suppressions qu'aux admins et après 120 jours. Reste sans limite :
-  identifiant, `printCount`, dates de première/dernière impression. Le journal local
-  `app_db.json` n'est pas concerné (fenêtre de 2000 entrées par appareil).
+- **Rétention suspendue** : la purge lancée par l'app d'un admin a été retirée, car elle permettait
+  d'effacer un journal. Les données s'accumulent jusqu'au lot 1E, qui doit définir une purge
+  indépendante des admins (et traiter aussi `export_events` et `student_images`).
 - Transparence : mention accessible par l'icône « Traçabilité » du menu, jamais imposée pendant le
   travail (`traceability_notice.dart`).
 
 ## 🧭 Panneau admin (`AdminScreen`, `lib/screens/admin_screen.dart`)
 
-Onglets (6) : **Tableau de bord** (StreamBuilder Firestore sur `members`, les lots confirmés et
+Onglets (7) : **Tableau de bord** (StreamBuilder Firestore sur `members`, les lots confirmés et
 `duplication_events` pour les KPIs/top classeurs, et sur `activity_feed` pour l'activité récente),
 **Utilisateurs** (StreamBuilder Firestore sur `members`, blocage/déblocage, choix du rôle parmi
 `admin`/`imprimerie`/`user`, suppression logique via `status: 'deleted'`, remise a zero des
-compteurs `stats`), **Invitations** (créer, partager, annuler), **Historique** (impressions par matricule ou par opérateur, lues
+compteurs `stats`), **Invitations** (créer, partager, annuler), **Contrôle** (approbation des réimpressions, sorties à vérifier), **Historique** (impressions par matricule ou par opérateur, lues
 sur le serveur), **Rapports** (rapports d'audit et finaux, lecture, partage), **Journal**
 (historique local par appareil, via `DatabaseService.logs`, non synchronisé Firestore).
-L'ouverture du panneau lance la purge de rétention.
 
 ## 🛠️ Commandes utiles
 

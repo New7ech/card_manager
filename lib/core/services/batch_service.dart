@@ -9,7 +9,7 @@ import 'role_policy.dart';
 import 'student_batch.dart';
 import 'student_draft_store.dart';
 
-export 'batch_backend.dart' show BatchException;
+export 'batch_backend.dart' show BatchException, ReprintApproval;
 
 /// Résultat d'une confirmation d'impression.
 class ConfirmResult {
@@ -86,7 +86,6 @@ class BatchService {
     CardDecision.aucune => 'new',
     CardDecision.retirer => 'removed',
     CardDecision.reimprimer => 'reprint',
-    CardDecision.attenteApprobation => 'pending_approval',
   };
 
   /// Contenu du lot enregistré à la validation (identique aux attentes de
@@ -108,6 +107,8 @@ class BatchService {
             'decision': decisionValue(c.decision),
             'reason': c.reason,
             'printCountAtCheck': c.history?.printCount ?? 0,
+            // Numéro lu sur la carte et remplacé par une saisie différente.
+            'readValue': ?c.replacedReading,
           },
       ],
       'itemKeys': [for (final c in toPrint) c.identifier!.key],
@@ -115,6 +116,7 @@ class BatchService {
       'cardCount': toPrint.length,
       'reprintCount': reasons.length,
       'removedCount': identified.length - toPrint.length,
+      'mismatchCount': toPrint.where((c) => c.replacedReading != null).length,
     };
   }
 
@@ -143,9 +145,29 @@ class BatchService {
         ownerUid: me.uid,
         ownerName: me.username,
         content: batchContent(draft),
+        fingerprints: [for (final c in draft.cards) ?c.fingerprint?.value],
       ),
     );
     return id;
+  }
+
+  /// Réimpressions encore à approuver, ou refusées, avant le PDF.
+  Future<ReprintApproval> fetchApproval(String batchId) =>
+      _guard(() => _backend.readApproval(batchId));
+
+  /// Trace la sortie du PDF, datée et attribuée. Hors ligne : refus, le
+  /// fichier ne doit pas quitter l'application.
+  Future<void> recordExport(String batchId, {required String channel}) async {
+    AuthService.instance.requirePermission(AppAction.classerCarteEtudiant);
+    final me = _me();
+    await _guard(
+      () => _backend.recordExport(
+        batchId,
+        channel: channel,
+        uid: me.uid,
+        username: me.username,
+      ),
+    );
   }
 
   /// Transitions hors confirmation.
@@ -284,17 +306,36 @@ class BatchService {
     return created ? 'Rapport envoye.' : 'Rapport deja envoye.';
   }
 
-  /// « Classer carte de visite » : trace la duplication avant de générer le
-  /// PDF. Hors ligne : refus.
-  Future<void> recordDuplication(int copies) async {
+  /// « Classer carte de visite » : trace la duplication (empreinte et motif)
+  /// avant de générer le PDF. Refusée hors ligne, si un identifiant
+  /// d'étudiant est lu sur la carte ([studentCardRead], Android seulement) ou
+  /// si l'image est déjà passée dans un lot de cartes d'étudiant.
+  Future<void> recordDuplication({
+    required int copies,
+    required String fingerprint,
+    required String reason,
+    bool studentCardRead = false,
+  }) async {
     AuthService.instance.requirePermission(AppAction.classerCarteVisite);
     if (copies < 1 || copies > 30) {
       throw const BatchException('Nombre de copies invalide (1 a 30).');
+    }
+    if (reason.trim().length < 3) {
+      throw const BatchException('Motif obligatoire (3 caracteres au moins).');
+    }
+    if (studentCardRead ||
+        await _guard(() => _backend.isStudentImage(fingerprint))) {
+      throw const BatchException(
+        "C'est une carte d'etudiant : utilisez « Classer carte d'etudiant », "
+        'qui verifie les reimpressions.',
+      );
     }
     final me = _me();
     await _guard(
       () => _backend.recordDuplication(
         copies: copies,
+        fingerprint: fingerprint,
+        reason: reason.trim(),
         uid: me.uid,
         username: me.username,
       ),

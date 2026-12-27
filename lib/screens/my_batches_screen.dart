@@ -2,6 +2,7 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 
 import 'conflict_reasons_dialog.dart';
+import 'reason_dialog.dart';
 
 import '../core/services/auth_service.dart';
 import '../core/services/batch_service.dart';
@@ -124,11 +125,21 @@ class _MyBatchesScreenState extends State<MyBatchesScreen> {
   }
 
   Future<void> _cancel(String batchId, BatchStatus status) async {
-    final sure = await _ask('Annuler le lot', 'Le lot sera annule.');
-    if (!sure) return;
+    final reason = await askReason(
+      context,
+      title: 'Annuler le lot',
+      hint: 'Motif (obligatoire si le PDF est sorti)',
+      cancelLabel: 'Retour',
+      confirmLabel: 'Annuler le lot',
+    );
+    if (reason == null) return;
     await _run(
-      () =>
-          BatchService.instance.transition(batchId, status, BatchStatus.annule),
+      () => BatchService.instance.transition(
+        batchId,
+        status,
+        BatchStatus.annule,
+        reason: reason,
+      ),
     );
   }
 

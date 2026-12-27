@@ -1,10 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import '../core/services/database_service.dart';
-import '../core/services/retention_service.dart';
+import '../core/services/admin_actions.dart';
 import '../core/services/auth_service.dart';
 import '../core/services/org_paths.dart';
 import '../core/services/role_policy.dart';
+import 'admin_control_tab.dart';
 import 'admin_history_tab.dart';
 import 'admin_invitations_tab.dart';
 import 'admin_reports_tab.dart';
@@ -55,12 +56,10 @@ class AdminScreen extends StatefulWidget {
 class _AdminScreenState extends State<AdminScreen> {
   final OrgPaths _org = OrgPaths.current;
 
-  @override
-  void initState() {
-    super.initState();
-    // Rétention (4 mois) : purge faite par l'app d'un admin, sans serveur.
-    RetentionService.instance.purgeExpiredOncePerSession();
-  }
+  /// Fenêtre du tableau de bord (4 mois) : borne aussi le nombre de lectures.
+  final Timestamp _since = Timestamp.fromDate(
+    DateTime.now().subtract(const Duration(days: 121)),
+  );
 
   void _showSnackBar(String message, {bool isError = false}) {
     ScaffoldMessenger.of(context).showSnackBar(
@@ -92,14 +91,10 @@ class _AdminScreenState extends State<AdminScreen> {
   Future<void> _handleUnblockUser(User user) async {
     if (!_ensureAdmin()) return;
     try {
-      await _usersCollection.doc(user.id).update({'status': 'active'});
+      await AdminActions.setMemberStatus(user.id, user.username, 'active');
       final details = 'Deblocage de l\'utilisateur : ${user.username}';
       await DatabaseService.instance.logActivity(
         AuthService.instance.currentUser?.username ?? 'admin',
-        'Deblocage',
-        details,
-      );
-      await AuthService.instance.logAdminActionToFirestore(
         'Deblocage',
         details,
       );
@@ -122,14 +117,13 @@ class _AdminScreenState extends State<AdminScreen> {
       return;
     }
     try {
-      await _usersCollection.doc(user.id).update({'status': 'blocked'});
+      await AdminActions.setMemberStatus(user.id, user.username, 'blocked');
       final details = 'Blocage de l\'utilisateur : ${user.username}';
       await DatabaseService.instance.logActivity(
         AuthService.instance.currentUser?.username ?? 'admin',
         'Blocage',
         details,
       );
-      await AuthService.instance.logAdminActionToFirestore('Blocage', details);
       _showSnackBar("Utilisateur '${user.username}' bloque.");
     } catch (_) {
       _showSnackBar("Impossible de bloquer '${user.username}'.", isError: true);
@@ -226,14 +220,10 @@ class _AdminScreenState extends State<AdminScreen> {
 
     if (confirm == true) {
       try {
-        await _usersCollection.doc(user.id).update({'status': 'deleted'});
+        await AdminActions.setMemberStatus(user.id, user.username, 'deleted');
         final details = 'Suppression de l\'utilisateur : ${user.username}';
         await DatabaseService.instance.logActivity(
           AuthService.instance.currentUser?.username ?? 'admin',
-          'Suppression',
-          details,
-        );
-        await AuthService.instance.logAdminActionToFirestore(
           'Suppression',
           details,
         );
@@ -272,20 +262,10 @@ class _AdminScreenState extends State<AdminScreen> {
 
     if (confirm == true) {
       try {
-        await _usersCollection.doc(user.id).update({
-          'stats.classement': 0,
-          'stats.duplication': 0,
-          'stats.ocr': 0,
-          'stats.impressionsConfirmees': 0,
-          'stats.reimpressions': 0,
-        });
+        await AdminActions.resetStats(user.id, user.username);
         final details = 'Compteurs remis a zero pour ${user.username}';
         await DatabaseService.instance.logActivity(
           AuthService.instance.currentUser?.username ?? 'admin',
-          'Reinitialisation Stats',
-          details,
-        );
-        await AuthService.instance.logAdminActionToFirestore(
           'Reinitialisation Stats',
           details,
         );
@@ -306,7 +286,7 @@ class _AdminScreenState extends State<AdminScreen> {
     final primary = Theme.of(context).colorScheme.primary;
 
     return DefaultTabController(
-      length: 6,
+      length: 7,
       child: Scaffold(
         appBar: AppBar(
           title: const Text('Panneau d\'Administration'),
@@ -321,6 +301,7 @@ class _AdminScreenState extends State<AdminScreen> {
               Tab(icon: Icon(Icons.dashboard_rounded), text: 'Tableau de bord'),
               Tab(icon: Icon(Icons.people), text: 'Utilisateurs'),
               Tab(icon: Icon(Icons.person_add_alt), text: 'Invitations'),
+              Tab(icon: Icon(Icons.rule), text: 'Controle'),
               Tab(icon: Icon(Icons.manage_search), text: 'Historique'),
               Tab(icon: Icon(Icons.outgoing_mail), text: 'Rapports'),
               Tab(icon: Icon(Icons.history), text: 'Journal'),
@@ -334,6 +315,7 @@ class _AdminScreenState extends State<AdminScreen> {
               _buildDashboardTab(),
               _buildUsersTab(),
               const AdminInvitationsTab(),
+              const AdminControlTab(),
               const AdminHistoryTab(),
               const AdminReportsTab(),
               _buildLogsTab(),
@@ -365,16 +347,19 @@ class _AdminScreenState extends State<AdminScreen> {
         }
 
         // Impressions et duplications : calculées à partir des lots confirmés
-        // et du journal (4 derniers mois, rétention), jamais de compteurs
+        // et du journal (4 derniers mois), jamais de compteurs
         // modifiables par les appareils.
         final users = snapshot.data!.docs;
         return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
           stream: _org.batches
               .where('status', isEqualTo: 'impression_confirmee')
+              .where('confirmedAt', isGreaterThanOrEqualTo: _since)
               .snapshots(),
           builder: (context, batchSnapshot) =>
               StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-                stream: _org.duplicationEvents.snapshots(),
+                stream: _org.duplicationEvents
+                    .where('createdAt', isGreaterThanOrEqualTo: _since)
+                    .snapshots(),
                 builder: (context, dupSnapshot) => _buildDashboardBody(
                   _dashboardStats(
                     users,

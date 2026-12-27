@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 
 import 'account_identity.dart';
+import 'admin_actions.dart';
 import 'app_environment.dart';
 import 'database_service.dart';
 import 'last_organisation.dart';
@@ -152,18 +153,14 @@ class AuthService {
           throw const _RoleChangeException('Utilisateur introuvable.');
         }
         final targetName = targetData['username'] ?? targetUid;
-        tx.update(_usersCollection.doc(targetUid), {
-          'role': newRole,
-          'updatedAt': FieldValue.serverTimestamp(),
-        });
-        tx.set(OrgPaths.current.activityFeed.doc(), {
-          'userId': actor.id,
-          'username': actorData['username'] ?? actor.username,
-          'action': 'Modif Role',
-          'details': 'Role de $targetName change en : $newRole',
-          'count': null,
-          'timestamp': FieldValue.serverTimestamp(),
-        });
+        // Rôle et trace dans la même transaction (exigé par les règles).
+        AdminActions.write(
+          tx,
+          target: _usersCollection.doc(targetUid),
+          data: {'role': newRole},
+          action: 'Modif Role',
+          details: 'Role de $targetName change en : $newRole',
+        );
       }, timeout: const Duration(seconds: 20));
       return AuthResult(success: true, message: 'Role mis a jour.');
     } on _RoleChangeException catch (e) {
@@ -230,30 +227,6 @@ class AuthService {
       });
     } catch (e) {
       debugPrint('Publication activity_feed impossible : $e');
-    }
-  }
-
-  Future<void> logAdminActionToFirestore(String action, String details) async {
-    final firebaseUser = _auth.currentUser;
-    if (firebaseUser == null) return;
-
-    try {
-      final username =
-          _currentUser?.username ??
-          firebaseUser.displayName ??
-          firebaseUser.email?.split('@').first ??
-          'Admin';
-
-      await OrgPaths.current.activityFeed.add({
-        'userId': firebaseUser.uid,
-        'username': username,
-        'action': action,
-        'details': details,
-        'count': null,
-        'timestamp': FieldValue.serverTimestamp(),
-      });
-    } catch (_) {
-      // Le journal distant admin ne doit jamais bloquer l'action locale.
     }
   }
 

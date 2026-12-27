@@ -35,6 +35,14 @@ function batchDoc(uid, ownerName, items) {
     removedCount: items.length - toPrint.length,
     confirmedKeys: [],
     confirmedCount: 0,
+    mismatchCount: 0,
+    exportCount: 0,
+    exportedKeys: [],
+    exportedSha256: '',
+    toReview: false,
+    lateReasons: false,
+    approvals: {},
+    refusals: {},
     createdAt: ST(),
     updatedAt: ST(),
   };
@@ -101,6 +109,8 @@ async function confirmChunk(client, actorUid, batchId, options = {}) {
     if (complete) {
       update.confirmedAt = ST();
       update.confirmedByUid = actorUid;
+      update.toReview = !(b.exportedKeys.every((k) => confirmedKeys.includes(k))
+        && !b.lateReasons && b.mismatchCount === 0);
       if (!skipReport) {
         tx.set(client.doc(`reports/${batchId}_audit`), {
           batchId,
@@ -118,4 +128,41 @@ async function confirmChunk(client, actorUid, batchId, options = {}) {
   });
 }
 
-module.exports = { ST, key, newBatchId, batchDoc, newCards, confirmChunk };
+/** Sortie du PDF, comme FirestoreBatchBackend.recordExport. */
+async function recordExport(client, uid, batchId, options = {}) {
+  const { channel = 'partage', batchPatch = {}, eventPatch = {}, skipEvent } = options;
+  return client.runTransaction(async (tx) => {
+    const ref = client.doc(`batches/${batchId}`);
+    const b = (await tx.get(ref)).data();
+    const event = client.collection('export_events').doc();
+    if (!skipEvent) {
+      tx.set(event, {
+        batchId, operatorUid: uid, operatorName: b.ownerName, channel,
+        cardCount: b.cardCount, pdfSha256: b.pdfSha256, createdAt: ST(), ...eventPatch,
+      });
+    }
+    tx.update(ref, {
+      exportCount: b.exportCount + 1,
+      exportedKeys: [...new Set([...b.exportedKeys, ...b.itemKeys])],
+      exportedSha256: b.pdfSha256,
+      lastExportId: event.id,
+      lastExportedAt: ST(),
+      toReview: true,
+      updatedAt: ST(),
+      ...batchPatch,
+    });
+  });
+}
+
+/** Action d'administration avec sa trace, comme AuthService.runAdminAction. */
+async function adminAction(client, uid, username, path, action, refId, data, logPatch = {}) {
+  const log = client.collection('activity_feed').doc();
+  const write = client.batch();
+  write.update(client.doc(path), { ...data, updatedAt: ST(), adminLogId: log.id });
+  write.set(log, {
+    userId: uid, username, action, details: 'Test', count: null, timestamp: ST(), refId, ...logPatch,
+  });
+  return write.commit();
+}
+
+module.exports = { recordExport, adminAction, ST, key, newBatchId, batchDoc, newCards, confirmChunk };

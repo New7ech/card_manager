@@ -31,7 +31,7 @@ class _AdminReportsTabState extends State<AdminReportsTab> {
     final batchSnap = await _org.batches.doc(batchId).get();
     final batch = batchSnap.data();
     if (batch == null) {
-      return 'Lot $batchId introuvable (purge apres 4 mois ?).';
+      return 'Lot $batchId introuvable.';
     }
     final events = await _org.printEvents
         .where('batchId', isEqualTo: batchId)

@@ -3,6 +3,7 @@
 //   node outils/comptes_fictifs.mjs
 //   flutter run -d chrome -t outils/parcours_organisations.dart
 // Chaque lancement crée une organisation fictive différente.
+import 'package:card_manager/core/services/admin_actions.dart';
 import 'package:card_manager/core/services/app_environment.dart';
 import 'package:card_manager/core/services/auth_service.dart';
 import 'package:card_manager/core/services/batch_service.dart';
@@ -10,7 +11,6 @@ import 'package:card_manager/core/services/batch_state.dart';
 import 'package:card_manager/core/services/org_paths.dart';
 import 'package:card_manager/core/services/organisation_service.dart';
 import 'package:card_manager/core/services/print_history_service.dart';
-import 'package:card_manager/core/services/retention_service.dart';
 import 'package:card_manager/core/services/role_policy.dart';
 import 'package:card_manager/core/services/student_batch.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -74,15 +74,36 @@ Future<StudentBatchDraft> _draft(List<String> values, {String? reason}) async {
   return draft;
 }
 
+/// Vrai si l'action est refusée avec un message contenant [text].
+Future<bool> _refused(Future<void> Function() action, String text) async {
+  try {
+    await action();
+    return false;
+  } on BatchException catch (e) {
+    return e.message.contains(text);
+  }
+}
+
 Future<String> _print(StudentBatchDraft draft) async {
+  final id = await BatchService.instance.submit(draft);
+  await _finish(id);
+  return id;
+}
+
+Future<void> _export(String id) async {
   final service = BatchService.instance;
-  final id = await service.submit(draft);
   await service.transition(
     id,
     BatchStatus.controle,
     BatchStatus.pdfPrepare,
     pdfSha256: 'a' * 64,
   );
+  await service.recordExport(id, channel: 'partage');
+}
+
+Future<void> _finish(String id) async {
+  final service = BatchService.instance;
+  await _export(id);
   await service.transition(
     id,
     BatchStatus.pdfPrepare,
@@ -90,7 +111,6 @@ Future<String> _print(StudentBatchDraft draft) async {
   );
   final result = await service.confirm(id, BatchStatus.envoyeImprimerie);
   if (!result.ok) throw StateError('conflits ${result.conflicts}');
-  return id;
 }
 
 Future<void> _run() async {
@@ -101,6 +121,9 @@ Future<void> _run() async {
   late String operatorCode;
   late String operatorUid;
   late String batchId;
+  late String cancelledId;
+  late String reprintId;
+  final studentImage = 'AB' * 16;
 
   await _step('super-admin : cree une organisation', () async {
     await _login('super-admin@exemple.test', '', 'fictif-123456');
@@ -174,9 +197,8 @@ Future<void> _run() async {
     return user.role == 'user' && _auth.accountEmail == null;
   });
   await _step('operateur : lot de 8 cartes confirme', () async {
-    batchId = await _print(
-      await _draft([for (var i = 1; i <= 8; i++) 'ETU-000$i']),
-    );
+    final draft = await _draft([for (var i = 1; i <= 8; i++) 'ETU-000$i']);
+    batchId = await _print(draft..setFingerprint(0, 'ab' * 32));
     return true;
   });
   await _step('operateur : rapport final publie une seule fois', () async {
@@ -191,6 +213,21 @@ Future<void> _run() async {
     await _print(await _draft(['ETU-0001'], reason: 'Carte perdue'));
     return true;
   });
+  await _step('operateur : PDF sorti puis annule, motif exige', () async {
+    final service = BatchService.instance;
+    final id = await service.submit(await _draft(['ETU-0100']));
+    cancelledId = id;
+    await _export(id);
+    Future<void> cancel(String reason) => service.transition(
+      id,
+      BatchStatus.pdfPrepare,
+      BatchStatus.annule,
+      reason: reason,
+    );
+    final refused = await _refused(() => cancel(''), 'motif');
+    await cancel('Planche ratee');
+    return refused;
+  });
   await _step('operateur : autre organisation refusee', () async {
     final other = OrgPaths('imprimerie-fictive');
     return await _denied(() => other.batches.get()) &&
@@ -203,7 +240,7 @@ Future<void> _run() async {
     return (await _auth.openSession(orgId)).role == 'admin';
   });
   await _step(
-    'admin : voit lots, rapports, flux et purge sans erreur',
+    'admin : voit lots, rapports, flux et sortie non confirmee',
     () async {
       final org = OrgPaths.current;
       final batches = await org.batches
@@ -211,10 +248,97 @@ Future<void> _run() async {
           .get();
       final reports = await org.reports.get();
       final feed = await org.activityFeed.get();
-      await RetentionService.instance.purgeExpiredOncePerSession();
-      return batches.size == 2 && reports.size == 3 && feed.size == 2;
+      final open = await org.batches.where('toReview', isEqualTo: true).get();
+      return batches.size == 2 &&
+          reports.size == 3 &&
+          feed.size == 2 &&
+          open.docs.map((d) => d.id).join() == cancelledId;
     },
   );
+  await _step('admin : verifie la sortie, n\'efface aucun journal', () async {
+    final org = OrgPaths.current;
+    await AdminActions.reviewExport(cancelledId, 'Planche detruite');
+    final open = await org.batches.where('toReview', isEqualTo: true).get();
+    final event = (await org.exportEvents.limit(1).get()).docs.single;
+    return open.size == 0 && await _denied(() => event.reference.delete());
+  });
+  await _step('carte de visite : image d\'etudiant refusee', () async {
+    Future<void> duplicate(String fingerprint, {bool read = false}) =>
+        BatchService.instance.recordDuplication(
+          copies: 30,
+          fingerprint: fingerprint,
+          reason: 'Commande fictive',
+          studentCardRead: read,
+        );
+    final known = await _refused(() => duplicate(studentImage), "d'etudiant");
+    final read = await _refused(
+      () => duplicate('CD' * 16, read: true),
+      "d'etudiant",
+    );
+    await duplicate('CD' * 16);
+    return known && read;
+  });
+  await _step('admin : exige l\'approbation des reimpressions', () async {
+    await AdminActions.setReprintApproval(true);
+    return true;
+  });
+  await _auth.logout();
+
+  await _step('operateur : reimpression en attente, PDF refuse', () async {
+    await _login('operateur', orgId, _password);
+    await _auth.openSession(orgId);
+    final service = BatchService.instance;
+    reprintId = await service.submit(
+      await _draft(['ETU-0002'], reason: 'Carte abimee'),
+    );
+    final approval = await service.fetchApproval(reprintId);
+    return approval.pending.length == 1 &&
+        await _refused(() => _export(reprintId), 'regles de securite');
+  });
+  await _auth.logout();
+
+  await _step('admin : refuse puis approuve la reimpression', () async {
+    await _login(adminEmail, '', _password);
+    await _auth.openSession(orgId);
+    final key = (await _draft(['ETU-0002'])).keysToCheck.first;
+    Future<void> decide(String reason, {String? refusal}) =>
+        AdminActions.decideReprint(
+          batchId: reprintId,
+          cardKey: key,
+          cardLabel: 'ETU-0002',
+          askedReason: reason,
+          refusal: refusal,
+        );
+    var stale = false;
+    try {
+      await decide('Motif perime');
+    } on AdminActionException catch (e) {
+      stale = e.message.contains('a change');
+    }
+    await decide('Carte abimee', refusal: 'Deja remise');
+    final approval = await BatchService.instance.fetchApproval(reprintId);
+    await decide('Carte abimee');
+    return stale && approval.refused[key] == 'Deja remise';
+  });
+  await _auth.logout();
+
+  await _step('operateur : reimpression approuvee confirmee', () async {
+    await _login('operateur', orgId, _password);
+    await _auth.openSession(orgId);
+    await _finish(reprintId);
+    return true;
+  });
+  await _auth.logout();
+
+  await _step('admin : remet a zero des compteurs, avec trace', () async {
+    await _login(adminEmail, '', _password);
+    await _auth.openSession(orgId);
+    await AdminActions.resetStats(operatorUid, 'operateur');
+    final logs = await OrgPaths.current.activityFeed
+        .where('action', isEqualTo: 'Reinitialisation Stats')
+        .get();
+    return logs.docs.single.data()['refId'] == operatorUid;
+  });
   await _step('admin : change le role puis bloque l\'operateur', () async {
     final r = await _auth.changeUserRole(
       targetUid: operatorUid,
@@ -222,10 +346,13 @@ Future<void> _run() async {
       newRole: 'imprimerie',
       activeAdminCount: 1,
     );
-    await OrgPaths.current.members.doc(operatorUid).update({
-      'status': 'blocked',
-    });
-    return r.success;
+    final untraced = await _denied(
+      () => OrgPaths.current.members.doc(operatorUid).update({
+        'status': 'blocked',
+      }),
+    );
+    await AdminActions.setMemberStatus(operatorUid, 'operateur', 'blocked');
+    return r.success && untraced;
   });
   await _step('admin : change son mot de passe', () async {
     final wrong = await _auth.changePassword('Mauvais-1', 'Nouveau-1234');
