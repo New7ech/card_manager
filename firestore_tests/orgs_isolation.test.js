@@ -8,10 +8,10 @@ const { describe, test } = require('node:test');
 const assert = require('node:assert/strict');
 const firebase = require('firebase/compat/app');
 const { readRules, initialize, scopeTo } = require('./layouts');
-const { ST, key, newBatchId, batchDoc, newCards, confirmChunk } = require('./lot_client');
+const { ST, key, newBatchId, batchDoc, newCards, confirmChunk, recordExport, JOURNAL_END, CARD_END } = require('./lot_client');
 
 const { Timestamp } = firebase.firestore;
-const RULES = readRules('firestore_orgs.rules');
+const RULES = readRules('firestore.rules');
 const DAY = 24 * 3600 * 1000;
 const old = () => Timestamp.fromMillis(Date.now() - 130 * DAY);
 const inDays = (n) => Timestamp.fromMillis(Date.now() + n * DAY);
@@ -63,8 +63,11 @@ async function seed(env) {
       await org.doc(`batches/${LOT}`).set({
         ...batchDoc(op, op.toLowerCase(), newCards('ETU-0001')),
         status: 'envoye_imprimerie',
+        pdfSha256: 'a'.repeat(64),
         updatedAt: old(),
       });
+      await org.doc('export_events/vieux').set({ operatorUid: op, batchId: LOT, createdAt: old() });
+      await org.doc(`student_images/${'0'.repeat(32)}`).set({ batchId: LOT, createdAt: old() });
       await org.doc(`cards/${key('ETU-0001')}`).set({
         idType: 'matricule', printCount: 1, firstPrintedAt: old(), lastPrintedAt: old(),
         lastPrintedByUid: op, lastPrintedByName: op.toLowerCase(), lastBatchId: 'x', hasOperator: true,
@@ -121,6 +124,7 @@ const COLLECTIONS = {
     create: (uid) => [key('ETU-0888'), {
       idType: 'matricule', printCount: 1, firstPrintedAt: ST(), lastPrintedAt: ST(),
       lastPrintedByUid: uid ?? 'x', lastPrintedByName: nameOf(uid), lastBatchId: LOT, hasOperator: true,
+      expireAt: CARD_END(),
     }],
     update: {
       hasOperator: false,
@@ -135,7 +139,7 @@ const COLLECTIONS = {
     create: (uid) => [`${LOT}_${key('ETU-0001')}`, {
       batchId: LOT, cardKey: key('ETU-0001'), idType: 'matricule', value: 'ETU-0001', kind: 'print',
       reason: '', printIndex: 1, operatorUid: 'opA', operatorName: 'opa', confirmedByUid: uid ?? 'x',
-      createdAt: ST(),
+      createdAt: ST(), expireAt: JOURNAL_END(),
     }],
     update: { reason: 'modifie' },
     mine: 'operatorUid',
@@ -144,15 +148,31 @@ const COLLECTIONS = {
     existing: 'vieux',
     create: (uid) => ['nouveau', {
       operatorUid: uid ?? 'x', operatorName: nameOf(uid), copies: 2, createdAt: ST(),
+      fingerprint: 'AB'.repeat(16), reason: 'Commande client', expireAt: JOURNAL_END(),
     }],
     update: { copies: 1 },
     mine: 'operatorUid',
+  },
+  export_events: {
+    existing: 'vieux',
+    create: (uid) => ['nouveau', {
+      batchId: LOT, operatorUid: uid ?? 'x', operatorName: nameOf(uid), channel: 'partage',
+      cardCount: 1, pdfSha256: 'a'.repeat(64), createdAt: ST(), expireAt: JOURNAL_END(),
+    }],
+    update: { channel: 'copie' },
+    mine: 'operatorUid',
+  },
+  student_images: {
+    existing: '0'.repeat(32),
+    create: () => ['1'.repeat(32), { batchId: LOT, createdAt: ST(), expireAt: CARD_END() }],
+    update: { createdAt: ST() },
+    mine: 'batchId',
   },
   reports: {
     existing: 'vieux',
     create: (uid) => [`${LOT}_final`, {
       batchId: LOT, kind: 'final', ownerUid: 'opA', ownerName: 'opa', createdByUid: uid ?? 'x',
-      createdAt: ST(), seenBy: [],
+      createdAt: ST(), seenBy: [], expireAt: JOURNAL_END(),
     }],
     update: (uid) => ({ seenBy: [uid ?? 'x'] }),
     mine: 'ownerUid',
@@ -161,6 +181,7 @@ const COLLECTIONS = {
     existing: 'vieux',
     create: (uid) => ['nouveau', {
       userId: uid ?? 'x', username: nameOf(uid), action: 'OCR', details: '', count: 1, timestamp: ST(),
+      expireAt: JOURNAL_END(),
     }],
     update: { count: 99 },
     mine: 'userId',
@@ -206,6 +227,7 @@ async function accessTo(env, uid) {
     await check(`${name}.update`, () => org.doc(`${name}/${c.existing}`).update(values(c.update)));
     await check(`${name}.delete`, () => org.doc(`${name}/${c.existing}`).delete());
   }
+  await check('sortie du lot de A', () => recordExport(org, uid ?? 'x', LOT));
   await check('confirmation du lot de A', () => confirmChunk(org, uid ?? 'x', LOT));
   return found;
 }
@@ -239,11 +261,13 @@ describe('isolation : acces exterieurs a A', () => {
     withRules(RULES, async (env) => {
       const found = await accessTo(env, 'adminA');
       for (const name of ['orgs.get', 'members.list', 'invitations.create', 'batches.create',
-        'batches.update', 'cards.list', 'cards.update', 'print_events.delete',
+        'batches.update', 'cards.list', 'export_events.list',
         'duplication_events.create', 'reports.update', 'activity_feed.create']) {
         assert.ok(found.includes(name), `${name} attendu : ${found}`);
       }
-      for (const name of ['orgs.update', 'orgs.delete', 'cards.create', 'cards.delete',
+      for (const name of ['orgs.update', 'orgs.delete', 'cards.create', 'cards.update', 'cards.delete',
+        'print_events.delete', 'batches.delete', 'reports.delete', 'activity_feed.delete',
+        'export_events.create', 'export_events.delete', 'student_images.delete',
         'print_events.create', 'print_events.update', 'members.delete']) {
         assert.ok(!found.includes(name), `${name} interdit`);
       }
@@ -280,6 +304,7 @@ describe('isolation : references et requetes croisees', () => {
       await opB.doc(`batches/${id}`).update({
         status: 'pdf_prepare', pdfSha256: 'a'.repeat(64), updatedAt: ST(),
       });
+      await recordExport(opB, 'opB', id);
       await opB.doc(`batches/${id}`).update({ status: 'envoye_imprimerie', updatedAt: ST() });
       assert.equal(await confirmChunk(opB, 'opB', id), true);
       const inA = await scopeTo('org-a', client(env, 'opA')).doc(`cards/${key('ETU-5000')}`).get();

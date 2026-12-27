@@ -1,1 +1,1 @@
-require('./suites/batches')(require('./layouts').legacy);
+require('./suites/batches')(require('./layouts').orgs);

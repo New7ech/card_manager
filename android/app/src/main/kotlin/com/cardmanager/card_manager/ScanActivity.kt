@@ -35,33 +35,11 @@ class ScanActivity : ComponentActivity() {
                     }
                     jsonResult.put("students", studentsArray)
                     
-                    // Génération du texte de rapport brut
-                    val reportText = buildReportText(cards)
-                    jsonResult.put("report_text", reportText)
-                    
                     resultIntent.putExtra("ocr_result", jsonResult.toString())
                     setResult(Activity.RESULT_OK, resultIntent)
                     finish()
                 }
             )
         }
-    }
-
-    private fun buildReportText(cards: List<StudentCard>): String {
-        val total = cards.size
-        val recognized = cards.count { it.isRecognized }
-        val unrecognized = total - recognized
-        val sb = StringBuilder()
-        sb.append("RAPPORT D'EXTRACTION OCR\n")
-        sb.append("========================\n")
-        sb.append("Total cartes détectées : $total\n")
-        sb.append("Cartes reconnues : $recognized\n")
-        sb.append("Cartes non reconnues : $unrecognized\n")
-        sb.append("------------------------\n\n")
-        cards.forEachIndexed { i, card ->
-            val status = if (card.isRecognized) "OK" else "ÉCHEC"
-            sb.append("${i+1}. NOM: ${card.nom} | PRÉNOM: ${card.prenom} (Page ${card.pageNumber}, Pos ${card.cardIndex}) [$status]\n")
-        }
-        return sb.toString()
     }
 }

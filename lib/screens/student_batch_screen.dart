@@ -18,6 +18,7 @@ import '../core/services/card_identifier.dart';
 import '../core/services/card_text_reader.dart';
 import '../core/services/database_service.dart';
 import '../core/services/file_service.dart';
+import '../core/services/private_pdfs.dart';
 import '../core/services/hash_service.dart';
 import '../core/services/pdf_service.dart';
 import '../core/services/print_history_service.dart';
@@ -102,14 +103,18 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
 
   BatchService get _batches => widget.batchService ?? BatchService.instance;
 
-  StudentDraftStore get _store =>
+  late final StudentDraftStore _store =
       widget.draftStore ?? StudentDraftStore.instance;
+
+  /// Réimpressions que l'organisation doit approuver avant le PDF.
+  ReprintApproval _approval = const ReprintApproval();
 
   bool get _isEditable => _status == BatchStatus.brouillon;
 
   @override
   void initState() {
     super.initState();
+    _store; // Fixé dès l'ouverture : brouillon du compte courant.
     _prepareDraft();
   }
 
@@ -209,6 +214,12 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
   void _persist() {
     final draft = _draft;
     if (draft == null) return;
+    // Lot terminé ou à refaire : le PDF (photos de cartes) ne sert plus.
+    if (_status.isTerminal || _status == BatchStatus.brouillon) {
+      final pdf = _pdfFile;
+      _pdfFile = null;
+      if (!kIsWeb) PrivatePdfs.instance.delete(pdf?.path);
+    }
     final Future<void> operation = _status.isTerminal
         ? _store.clear()
         : _store.save(
@@ -379,7 +390,8 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
     try {
       final isMobile = Platform.isAndroid || Platform.isIOS;
       final fullAccess =
-          Platform.isAndroid && await Permission.manageExternalStorage.isGranted;
+          Platform.isAndroid &&
+          await Permission.manageExternalStorage.isGranted;
       // Image importée depuis la galerie : copie privée de l'application,
       // inutile de la déplacer sur place.
       bool inPlace(BatchCard c) =>
@@ -465,9 +477,19 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
         setState(() {
           _batchId = batchId;
           _status = BatchStatus.controle;
+          _approval = const ReprintApproval();
         });
       },
     );
+    if (submitted && draft.reprintCount > 0) {
+      // Informe tout de suite d'une attente ; revérifié avant le PDF.
+      try {
+        final approval = await _batches.fetchApproval(_batchId!);
+        if (mounted) setState(() => _approval = approval);
+      } on BatchException {
+        // Relu par « Préparer le PDF ».
+      }
+    }
     // En cas d'échec, le message d'erreur de la validation reste affiché.
     if (submitted && sortMessage != null) _showSnackBar(sortMessage);
   }
@@ -491,6 +513,13 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
   Future<void> _preparePdf() async {
     final draft = _draft!;
     await _runStep('Generation du PDF...', () async {
+      final approval = await _batches.fetchApproval(_batchId!);
+      setState(() => _approval = approval);
+      if (approval.isBlocked) {
+        throw const BatchException(
+          "Des reimpressions attendent l'accord d'un administrateur.",
+        );
+      }
       final files = draft.cardsToPrint.map((c) => XFile(c.sourcePath)).toList();
       final bytes = await PdfService.generateCardGridPdf(
         files,
@@ -506,10 +535,8 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
           mimeType: 'application/pdf',
         );
       } else {
-        final dir = await getApplicationDocumentsDirectory();
-        final path = '${dir.path}/$fileName';
-        await File(path).writeAsBytes(bytes);
-        pdfFile = XFile(path);
+        final file = await PrivatePdfs.instance.write(fileName, bytes);
+        pdfFile = XFile(file.path);
       }
       final digest = sha256.convert(bytes).toString();
       await _batches.transition(
@@ -525,19 +552,23 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
     });
   }
 
+  bool _pdfAvailable() {
+    final pdf = _pdfFile;
+    if (pdf != null && (kIsWeb || File(pdf.path).existsSync())) return true;
+    _showSnackBar(
+      'PDF introuvable sur cet appareil : annulez le lot et recommencez.',
+      isError: true,
+    );
+    return false;
+  }
+
   /// Copie le PDF du lot à l'endroit choisi par l'utilisateur (fenêtre
   /// « Enregistrer sous » d'Android, ex. Téléchargements). Le PDF généré est
   /// d'abord dans le dossier privé de l'app, invisible depuis « Fichiers ».
   /// Retourne l'emplacement choisi, ou `null` (annulation ou échec).
   Future<String?> _exportPdf() async {
-    final pdf = _pdfFile;
-    if (pdf == null || (!kIsWeb && !File(pdf.path).existsSync())) {
-      _showSnackBar(
-        'PDF introuvable sur cet appareil : annulez le lot et recommencez.',
-        isError: true,
-      );
-      return null;
-    }
+    if (!_pdfAvailable()) return null;
+    final pdf = _pdfFile!;
     if (kIsWeb) {
       // Navigateur : téléchargement direct (dossier Téléchargements).
       try {
@@ -573,9 +604,17 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
     }
   }
 
+  /// Trace la sortie AVANT que le PDF quitte l'application. `false` : rien
+  /// n'est tracé (hors ligne, refus), le fichier ne sort pas.
+  Future<bool> _traceExport(String channel) => _runStep(
+    'Enregistrement de la sortie...',
+    () => _batches.recordExport(_batchId!, channel: channel),
+  );
+
   /// « Enregistrer » : le lot ne passe à « enregistré localement » qu'une
   /// fois le PDF réellement enregistré là où l'utilisateur l'a choisi.
   Future<void> _saveLocally() async {
+    if (!_pdfAvailable() || !await _traceExport('enregistrement')) return;
     final target = await _exportPdf();
     if (target == null) return;
     await _runStep('Enregistrement...', () async {
@@ -594,13 +633,14 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
   /// Nouvelle copie du PDF (ex. fichier perdu avant la confirmation) ; ne
   /// change pas l'état du lot.
   Future<void> _saveCopy() async {
+    if (!_pdfAvailable() || !await _traceExport('copie')) return;
     final target = await _exportPdf();
     if (target != null) _showSnackBar('Copie enregistree : $target');
   }
 
   Future<void> _sendToPrinter() async {
-    final pdf = _pdfFile;
-    if (pdf == null) return;
+    if (!_pdfAvailable() || !await _traceExport('partage')) return;
+    final pdf = _pdfFile!;
     final ShareResult result;
     try {
       result = await SharePlus.instance.share(
@@ -726,7 +766,7 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
     final reason = await askReason(
       context,
       title: 'Annuler le lot',
-      hint: "Motif d'annulation (facultatif)",
+      hint: 'Motif (obligatoire si le PDF est sorti)',
       cancelLabel: 'Retour',
       confirmLabel: 'Annuler le lot',
     );
@@ -799,6 +839,8 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
       padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
       children: [
         _buildStatusBanner(),
+        if (_status == BatchStatus.controle && _approval.isBlocked)
+          _buildApprovalNotice(),
         const SizedBox(height: 12),
         Text(
           '${draft.cards.length - sortedCount} carte(s) dans le lot'
@@ -815,6 +857,26 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
         for (var i = 0; i < draft.cards.length; i++)
           if (!_isSorted(draft.cards[i])) _buildCardTile(draft, i),
       ],
+    );
+  }
+
+  Widget _buildApprovalNotice() {
+    String label(String key) => CardIdentifier.labelOfKey(key);
+    return Padding(
+      padding: const EdgeInsets.only(top: 12),
+      child: _chip(
+        Icons.hourglass_top,
+        [
+          if (_approval.pending.isNotEmpty)
+            "En attente d'un administrateur : "
+                '${_approval.pending.map(label).join(', ')}.',
+          for (final e in _approval.refused.entries)
+            'Reimpression refusee : ${label(e.key)} (${e.value}).',
+          'Touchez « Preparer le PDF » pour actualiser, ou « Modifier » pour '
+              'retirer ces cartes et continuer.',
+        ].join('\n'),
+        Colors.orange.shade800,
+      ),
     );
   }
 
@@ -864,6 +926,16 @@ class _StudentBatchScreenState extends State<StudentBatchScreen> {
                 ],
               ),
               const SizedBox(height: 8),
+              if (card.replacedReading != null) ...[
+                _chip(
+                  Icons.compare_arrows,
+                  'Numero saisi different du numero lu '
+                  '(${card.replacedReading}) : verifiez. '
+                  "L'ecart sera signale a l'administrateur.",
+                  Colors.red.shade800,
+                ),
+                const SizedBox(height: 6),
+              ],
               _buildStatus(card),
               if (_isEditable) _buildDecisionButtons(index, card),
             ],

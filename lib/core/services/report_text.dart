@@ -44,6 +44,16 @@ String buildBatchReport({
     'Statut : ${status?.label ?? batch['status']}',
     'Cartes imprimees : ${events.length} (dont ${reprints.length} reimpression(s))',
     'Cartes retirees du lot : $removed',
+    if ((batch['exportCount'] as num? ?? 0) > 0)
+      'Sorties du PDF : ${batch['exportCount']}',
+    if (batch['lateReasons'] == true)
+      'Motif de reimpression ajoute apres la sortie du PDF',
+    for (final item in batch['items'] as List? ?? const [])
+      if (item is Map &&
+          item['readValue'] != null &&
+          item['decision'] != 'removed')
+        'Numero saisi different du numero lu : ${item['value']} '
+            '(lu : ${item['readValue']})',
     if (cancelReason.isNotEmpty) "Motif d'annulation : $cancelReason",
   ];
   if (reprints.isNotEmpty) {

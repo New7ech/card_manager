@@ -1,5 +1,7 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 
+import 'org_paths.dart';
+
 /// État d'impression d'une carte dans l'historique central `cards/{key}`.
 class PrintHistoryEntry {
   final int printCount;
@@ -18,10 +20,9 @@ class PrintHistoryEntry {
     return PrintHistoryEntry(
       printCount: rawCount is num ? rawCount.toInt() : 0,
       lastPrintedAt: rawDate is Timestamp ? rawDate.toDate() : null,
-      // Effacé après 4 mois (rétention) : seule la trace minimale reste.
+      // Absent des anciennes fiches purgées avant le lot 1D.
       lastPrintedByName:
-          data['lastPrintedByName']?.toString() ??
-          'operateur non conserve (plus de 4 mois)',
+          data['lastPrintedByName']?.toString() ?? 'operateur non conserve',
     );
   }
 }
@@ -55,8 +56,7 @@ class PrintHistoryService {
   // Lecture forcée sur le serveur (jamais le cache local) : hors ligne,
   // Firestore lève une erreur au lieu de renvoyer un historique périmé.
   static Future<Map<String, dynamic>?> _readFromServer(String key) async {
-    final snapshot = await FirebaseFirestore.instance
-        .collection('cards')
+    final snapshot = await OrgPaths.current.cards
         .doc(key)
         .get(const GetOptions(source: Source.server));
     return snapshot.exists ? snapshot.data() : null;

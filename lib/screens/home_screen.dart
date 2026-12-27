@@ -12,12 +12,18 @@ import 'package:share_plus/share_plus.dart';
 import '../core/services/file_service.dart';
 import '../core/services/hash_service.dart';
 import '../core/services/pdf_service.dart';
+import '../core/services/private_pdfs.dart';
+import 'ocr_report.dart';
 import '../core/services/auth_service.dart';
 import '../core/services/batch_service.dart';
+import '../core/services/card_identifier.dart';
+import '../core/services/card_text_reader.dart';
 import '../core/services/database_service.dart';
 import '../core/services/role_policy.dart';
 import '../core/services/student_draft_store.dart';
 import 'admin_screen.dart';
+import 'duplication_dialog.dart';
+import 'my_account_screen.dart';
 import 'my_batches_screen.dart';
 import 'role_guard.dart';
 import 'student_batch_screen.dart';
@@ -115,11 +121,10 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
           // Les cartes déjà rangées ne sont pas réimportées.
           files = selection?.files
               .where(
-                (f) =>
-                    !FileService.isInFolder(
-                      f.path,
-                      StudentBatchScreen.alreadyPrintedFolder,
-                    ),
+                (f) => !FileService.isInFolder(
+                  f.path,
+                  StudentBatchScreen.alreadyPrintedFolder,
+                ),
               )
               .map((f) => XFile(f.path))
               .toList();
@@ -413,16 +418,24 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
 
   Future<void> _handleDupliquer() async {
     if (!_ensureAllowed(AppAction.classerCarteVisite)) return;
-    final int? count = await _askCopyCount();
-    if (count == null) return;
+    final request = await askDuplication(context);
+    if (request == null) return;
+    final count = request.copies;
 
     final files = await _pickImages(singleOnly: true);
     if (files == null) return;
 
     // Traçage dans Firestore AVANT génération : sans connexion, pas de PDF.
     try {
-      _setLoading(true, 'Enregistrement de la duplication...');
-      await BatchService.instance.recordDuplication(count);
+      _setLoading(true, 'Contrôle et enregistrement de la duplication...');
+      final hash = await HashService.calculateSha256(files.first);
+      final read = await CardTextReader.read(files.first.path);
+      await BatchService.instance.recordDuplication(
+        copies: count,
+        fingerprint: CardIdentifier.fromFingerprint(hash).value,
+        reason: request.reason,
+        studentCardRead: read != null,
+      );
     } on BatchException catch (e) {
       _setLoading(false);
       _showSnackBar(e.message);
@@ -430,6 +443,11 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
     } on AccessDeniedException catch (e) {
       _setLoading(false);
       _showSnackBar(e.message);
+      return;
+    } catch (e) {
+      // Image illisible : rien n'est tracé, aucun PDF.
+      _setLoading(false);
+      _showSnackBar(_friendlyError(e));
       return;
     }
 
@@ -449,10 +467,8 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
           mimeType: 'application/pdf',
         );
       } else {
-        final dir = await getApplicationDocumentsDirectory();
-        final path = '${dir.path}/$fileName';
-        await File(path).writeAsBytes(bytes);
-        pdfFile = XFile(path);
+        final file = await PrivatePdfs.instance.write(fileName, bytes);
+        pdfFile = XFile(file.path);
       }
 
       _setLoading(false);
@@ -507,7 +523,6 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
   void _showOcrResultDialog(Map<String, dynamic> result) {
     final int total = result['total_cards'] ?? 0;
     final List<dynamic> students = result['students'] ?? [];
-    final String reportText = result['report_text'] ?? '';
 
     final currentUser = AuthService.instance.currentUser;
     final username = currentUser?.username ?? 'Inconnu';
@@ -611,56 +626,19 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
               backgroundColor: Colors.purple.shade600,
               foregroundColor: Colors.white,
             ),
-            onPressed: () {
+            onPressed: () async {
+              final withNames = await askOcrReportNames(ctx);
+              if (withNames == null || !ctx.mounted) return;
               SharePlus.instance.share(
-                ShareParams(text: reportText, subject: 'Rapport OCR Étudiants'),
+                ShareParams(
+                  text: ocrReportText(result, withNames: withNames),
+                  subject: 'Rapport OCR Étudiants',
+                ),
               );
               Navigator.pop(ctx);
             },
           ),
         ],
-      ),
-    );
-  }
-
-  Future<int?> _askCopyCount() {
-    int selectedCount = 10;
-    return showDialog<int>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, set) => AlertDialog(
-          title: const Text('Nombre de copies'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                '$selectedCount copies',
-                style: const TextStyle(
-                  fontSize: 26,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-              Slider(
-                value: selectedCount.toDouble(),
-                min: 1,
-                max: 30,
-                divisions: 29,
-                label: '$selectedCount',
-                onChanged: (v) => set(() => selectedCount = v.round()),
-              ),
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('Annuler'),
-            ),
-            ElevatedButton(
-              onPressed: () => Navigator.pop(ctx, selectedCount),
-              child: const Text('Valider'),
-            ),
-          ],
-        ),
       ),
     );
   }
@@ -678,7 +656,10 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
         content: Text(content),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context),
+            onPressed: () {
+              Navigator.pop(context);
+              PrivatePdfs.instance.delete(kIsWeb ? null : fileToShare.path);
+            },
             child: const Text('Fermer'),
           ),
           if (kIsWeb)
@@ -695,14 +676,20 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
             ElevatedButton.icon(
               icon: const Icon(Icons.share),
               label: const Text('Partager le PDF'),
-              onPressed: () {
-                SharePlus.instance.share(
-                  ShareParams(
-                    files: [fileToShare],
-                    text: 'Voici mon PDF généré !',
-                  ),
-                );
+              onPressed: () async {
                 Navigator.pop(context);
+                try {
+                  await SharePlus.instance.share(
+                    ShareParams(
+                      files: [fileToShare],
+                      text: 'Voici mon PDF généré !',
+                    ),
+                  );
+                } catch (_) {
+                  _showSnackBar('Partage indisponible sur cet appareil.');
+                } finally {
+                  await PrivatePdfs.instance.delete(fileToShare.path);
+                }
               },
             ),
         ],
@@ -750,37 +737,54 @@ class _MainMenuScreenState extends State<MainMenuScreen> {
       child: Row(
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
-          Row(
-            children: [
-              CircleAvatar(
-                backgroundColor: isAdmin
-                    ? Colors.purple.shade50
-                    : Colors.blue.shade50,
-                radius: 18,
-                child: Icon(
-                  isAdmin ? Icons.admin_panel_settings : Icons.person,
-                  color: isAdmin ? Colors.purple : Colors.blue,
-                  size: 20,
+          Expanded(
+            child: Tooltip(
+              message: 'Mon compte',
+              child: InkWell(
+                onTap: () => Navigator.of(context).push(
+                  MaterialPageRoute(builder: (_) => const MyAccountScreen()),
+                ),
+                child: Row(
+                  children: [
+                    CircleAvatar(
+                      backgroundColor: isAdmin
+                          ? Colors.purple.shade50
+                          : Colors.blue.shade50,
+                      radius: 18,
+                      child: Icon(
+                        isAdmin ? Icons.admin_panel_settings : Icons.person,
+                        color: isAdmin ? Colors.purple : Colors.blue,
+                        size: 20,
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            currentUser?.username ?? 'Utilisateur',
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontWeight: FontWeight.bold,
+                              fontSize: 14,
+                            ),
+                          ),
+                          Text(
+                            '${role?.label ?? 'Aucun role'} · ${currentUser?.orgId ?? ''}',
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: Colors.grey.shade600,
+                              fontSize: 11,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
                 ),
               ),
-              const SizedBox(width: 10),
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    currentUser?.username ?? 'Utilisateur',
-                    style: const TextStyle(
-                      fontWeight: FontWeight.bold,
-                      fontSize: 14,
-                    ),
-                  ),
-                  Text(
-                    role?.label ?? 'Aucun role',
-                    style: TextStyle(color: Colors.grey.shade600, fontSize: 11),
-                  ),
-                ],
-              ),
-            ],
+            ),
           ),
           Row(
             children: [

@@ -5,11 +5,14 @@ import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart' as firebase_auth;
 import 'core/services/app_environment.dart';
 import 'core/services/auth_service.dart';
-import 'core/services/database_service.dart';
+import 'core/services/firestore_cache.dart';
+import 'core/services/org_paths.dart';
+import 'core/services/private_pdfs.dart';
 import 'core/services/role_policy.dart';
 import 'core/services/telegram_service.dart';
 import 'screens/login_screen.dart';
 import 'screens/home_screen.dart';
+import 'screens/session_gate.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -22,8 +25,8 @@ void main() async {
     return;
   }
 
-  // Initialize local JSON database for activity logs.
-  await DatabaseService.instance.init();
+  await FirestoreCache.finishPendingClear();
+  await PrivatePdfs.instance.sweep();
 
   // Le token Telegram ne doit plus jamais résider sur un appareil.
   await TelegramService.instance.purgeLegacyLocalConfig();
@@ -118,21 +121,12 @@ class CardManagerApp extends StatelessWidget {
             return const LoginScreen();
           }
 
-          return FutureBuilder<User?>(
-            future: AuthService.instance.checkSession(),
-            builder: (_, sessionSnapshot) {
-              if (sessionSnapshot.connectionState != ConnectionState.done) {
-                return _buildLoadingScreen();
-              }
-
-              final sessionUser = sessionSnapshot.data;
-              return sessionUser != null
-                  ? _BlockWatcher(
-                      uid: sessionUser.id,
-                      child: const MainMenuScreen(),
-                    )
-                  : const LoginScreen();
-            },
+          final uid = snapshot.data!.uid;
+          return SessionGate(
+            key: ValueKey(uid),
+            uid: uid,
+            child: (_) =>
+                _BlockWatcher(uid: uid, child: const MainMenuScreen()),
           );
         },
       ),
@@ -181,8 +175,7 @@ class _BlockWatcherState extends State<_BlockWatcher> {
   }
 
   void _startWatching() {
-    _subscription = FirebaseFirestore.instance
-        .collection('users')
+    _subscription = OrgPaths.current.members
         .doc(widget.uid)
         .snapshots()
         .listen(_handleProfileSnapshot, onError: _handleWatchError);
@@ -192,17 +185,18 @@ class _BlockWatcherState extends State<_BlockWatcher> {
   // on déconnecte plutôt que de laisser l'app tourner avec un rôle périmé.
   Future<void> _handleWatchError(Object error) async {
     if (_isHandlingAccountClosure) return;
+    // Déconnexion volontaire : l'écoute est refusée juste après, sans anomalie.
+    if (AuthService.instance.currentUser == null) return;
     _isHandlingAccountClosure = true;
-    LoginScreenNotice.showOnNextBuild(
-      'Session invalide. Veuillez vous reconnecter.',
-    );
-    await AuthService.instance.logout();
+    await _closeSession('Session invalide. Veuillez vous reconnecter.');
   }
 
   Future<void> _handleProfileSnapshot(
     DocumentSnapshot<Map<String, dynamic>> snapshot,
   ) async {
-    if (_isHandlingAccountClosure) return;
+    if (_isHandlingAccountClosure || AuthService.instance.isDeletingAccount) {
+      return;
+    }
 
     final status = snapshot.data()?['status']?.toString();
     if (snapshot.exists && status == 'active') {
@@ -211,7 +205,13 @@ class _BlockWatcherState extends State<_BlockWatcher> {
     }
 
     _isHandlingAccountClosure = true;
-    LoginScreenNotice.showOnNextBuild(_accountClosureMessage(snapshot, status));
+    await _closeSession(_accountClosureMessage(snapshot, status));
+  }
+
+  // Ferme aussi les écrans ouverts au-dessus du menu.
+  Future<void> _closeSession(String message) async {
+    LoginScreenNotice.showOnNextBuild(message);
+    appNavigatorKey.currentState?.popUntil((route) => route.isFirst);
     await AuthService.instance.logout();
   }
 

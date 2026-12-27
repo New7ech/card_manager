@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'auth_service.dart';
 import 'batch_state.dart';
 import 'local_data_directory.dart';
 import 'student_batch.dart';
@@ -77,16 +78,26 @@ String newBatchId() {
 }
 
 class StudentDraftStore {
-  static final StudentDraftStore instance = StudentDraftStore(
-    localDataDirectory,
-  );
+  static final Map<String, StudentDraftStore> _byAccount = {};
+
+  /// Brouillon du compte connecté : un autre compte sur le même appareil ne
+  /// le voit pas et ne peut pas l'écraser. Un écran garde cet objet pendant
+  /// toute sa durée de vie, même si la session se ferme entre-temps.
+  static StudentDraftStore get instance {
+    final uid = AuthService.instance.currentUser?.id ?? '';
+    return _byAccount.putIfAbsent(
+      uid,
+      () => StudentDraftStore(localDataDirectory, account: uid),
+    );
+  }
 
   /// [directory] : dossier de sauvegarde (injectable pour les tests).
-  StudentDraftStore(this._directory);
+  StudentDraftStore(this._directory, {String account = ''})
+    : _fileName = 'brouillon_lot_etudiant_$account.json';
 
   final Future<Directory> Function() _directory;
 
-  static const _fileName = 'brouillon_lot_etudiant.json';
+  final String _fileName;
 
   Future<File> _file() async => File('${(await _directory()).path}/$_fileName');
 

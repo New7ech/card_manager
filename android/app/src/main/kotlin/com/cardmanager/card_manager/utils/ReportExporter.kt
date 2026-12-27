@@ -17,7 +17,8 @@ object ReportExporter {
     private const val tag = "[ReportExporter]"
 
     /**
-     * Génère et partage le rapport textuel au format TXT.
+     * Génère et partage le rapport textuel au format TXT, sans aucun nom :
+     * les noms ne sortent que par un choix explicite dans l'écran Flutter.
      */
     fun exportReport(context: Context, cards: List<StudentCard>) {
         val dateFormat = SimpleDateFormat("dd/MM/yyyy HH:mm:ss", Locale.getDefault())
@@ -34,17 +35,16 @@ object ReportExporter {
             append("Cartes non reconnues : ${cards.count { !it.isRecognized }}\n")
             append("-----------------------------------------\n\n")
             
-            append(String.format(Locale.getDefault(), "%-5s | %-20s | %-20s | %s\n", "N°", "NOM", "PRÉNOM", "PAGE (POSITION)"))
+            append(String.format(Locale.getDefault(), "%-5s | %-12s | %s\n", "N°", "LECTURE", "PAGE (POSITION)"))
             append("----------------------------------------------------------------------\n")
 
             cards.forEachIndexed { index, card ->
                 append(
                     String.format(
                         Locale.getDefault(),
-                        "%-5d | %-20s | %-20s | Page %d (Pos %d)\n",
+                        "%-5d | %-12s | Page %d (Pos %d)\n",
                         index + 1,
-                        if (card.isRecognized) card.nom else "NON RECONNU",
-                        if (card.isRecognized) card.prenom else "NON RECONNU",
+                        if (card.isRecognized) "RECONNUE" else "NON RECONNUE",
                         card.pageNumber,
                         card.cardIndex
                     )

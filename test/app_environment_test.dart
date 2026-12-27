@@ -21,8 +21,10 @@ AppEnvironment _resolve(
   String name, {
   bool release = false,
   FirebaseOptions? options,
+  bool productionOpen = AppEnvironment.productionOpen,
 }) => AppEnvironment.resolve(
   name: name,
+  productionOpen: productionOpen,
   releaseMode: release,
   testOptions: options,
 );
@@ -50,8 +52,15 @@ void main() {
     expect(() => _resolve('emulateur', release: true), _refused('CARD_ENV'));
   });
 
-  test('production : uniquement par option explicite, sans bandeau', () {
-    final env = _resolve('production', release: true);
+  test('production : fermee tant que les donnees ne sont pas migrees', () {
+    expect(
+      () => _resolve('production', release: true),
+      _refused('Production fermée'),
+    );
+  });
+
+  test('production ouverte : par option explicite, sans bandeau', () {
+    final env = _resolve('production', release: true, productionOpen: true);
     expect(env.options.projectId, AppEnvironment.productionProjectId);
     expect(env.googleSignInAvailable, isTrue);
     expect(env.bannerLabel, isNull);
@@ -150,5 +159,17 @@ void main() {
   testWidgets('configuration invalide : message affiche', (tester) async {
     await tester.pumpWidget(const EnvironmentErrorApp(message: 'raison'));
     expect(find.textContaining('raison'), findsOneWidget);
+  });
+
+  test('web : emulateur uniquement depuis localhost', () {
+    String? problem(EnvironmentKind kind, String url) =>
+        AppEnvironment.webAddressProblem(kind, Uri.parse(url));
+    const emulator = EnvironmentKind.emulateur;
+    expect(problem(emulator, 'http://localhost:8123/'), isNull);
+    expect(problem(emulator, 'http://127.0.0.1:8123/'), isNotNull);
+    expect(
+      problem(EnvironmentKind.test, 'https://essai.exemple.test/'),
+      isNull,
+    );
   });
 }

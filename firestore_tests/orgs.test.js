@@ -1,4 +1,4 @@
-// Organisations, invitations et arrivée d'un membre (firestore_orgs.rules).
+// Organisations, invitations et arrivée d'un membre (firestore.rules).
 const { describe, test, before, after, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
 const { assertFails, assertSucceeds } = require('@firebase/rules-unit-testing');
@@ -184,8 +184,8 @@ describe('arrivee d\'un membre', () => {
   });
 
   test('un membre bloque ne revient pas avec un nouveau code', async () => {
-    await assertSucceeds(
-      db('adminA').doc('orgs/org-a/members/opA').update({ status: 'blocked', updatedAt: ST() }));
+    await env.withSecurityRulesDisabled((ctx) =>
+      ctx.firestore().doc('orgs/org-a/members/opA').update({ status: 'blocked' }));
     await assertFails(join('opA'));
   });
 });

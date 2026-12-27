@@ -1,11 +1,13 @@
 // Tests des règles Firestore sur l'émulateur, avec des comptes fictifs.
-// Suite commune aux deux structures (voir layouts.js).
+// Les chemins sont ceux d'une organisation (`users/x` = `orgs/A/members/x`,
+// voir layouts.js).
 // Lancement depuis la racine du dépôt :
 //   firebase emulators:exec --only firestore --project demo-card-manager "npm --prefix firestore_tests test"
 const { describe, test, before, after, beforeEach } = require('node:test');
 const { assertFails, assertSucceeds } = require('@firebase/rules-unit-testing');
 const firebase = require('firebase/compat/app');
 require('firebase/compat/firestore');
+const { adminAction, JOURNAL_END } = require('../lot_client');
 
 const { FieldValue, Timestamp } = firebase.firestore;
 
@@ -27,6 +29,10 @@ let env;
 const db = (uid) =>
   layout.scope((uid ? env.authenticatedContext(uid) : env.unauthenticatedContext()).firestore());
 
+/** Action de admin1 sur un membre, avec sa trace. */
+const act = (target, action, data, logPatch) =>
+  adminAction(db('admin1'), 'admin1', 'admin_un', `users/${target}`, action, target, data, logPatch);
+
 before(async () => {
   env = await layout.initialize();
 });
@@ -38,6 +44,7 @@ after(async () => {
 beforeEach(async () => {
   await env.clearFirestore();
   await env.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().doc('orgs/org-a').set({ name: 'A' });
     const fs = layout.scope(ctx.firestore());
     for (const [uid, profile] of Object.entries(PROFILES)) {
       await fs.doc(`users/${uid}`).set({
@@ -89,43 +96,7 @@ describe('users : lecture', () => {
   });
 });
 
-// Avec des organisations, l'inscription passe par une invitation : voir
-// orgs.test.js.
-describe('users : creation du profil', { skip: !layout.openSignup }, () => {
-  const profile = (uid, extra = {}) => ({
-    uid,
-    username: 'nouveau',
-    status: 'active',
-    provider: 'password',
-    createdAt: FieldValue.serverTimestamp(),
-    lastLoginAt: FieldValue.serverTimestamp(),
-    updatedAt: FieldValue.serverTimestamp(),
-    ...extra,
-  });
-
-  test('inscription : profil actif sans role accepte', async () => {
-    await assertSucceeds(db('nouveau').doc('users/nouveau').set(profile('nouveau')));
-  });
-
-  test('inscription : impossible de s\'attribuer un role', async () => {
-    for (const role of ['user', 'admin', 'imprimerie']) {
-      await assertFails(db('nouveau').doc('users/nouveau').set(profile('nouveau', { role })));
-    }
-  });
-
-  test('inscription : impossible de se creer des compteurs ou un statut', async () => {
-    await assertFails(
-      db('nouveau').doc('users/nouveau').set(profile('nouveau', { stats: { classement: 99 } })),
-    );
-    await assertFails(
-      db('nouveau').doc('users/nouveau').set(profile('nouveau', { status: 'blocked' })),
-    );
-  });
-
-  test('personne ne cree le profil d\'un autre, meme un admin', async () => {
-    await assertFails(db('admin1').doc('users/autre').set(profile('autre')));
-  });
-});
+// Inscription : uniquement par invitation, voir orgs.test.js.
 
 describe('users : role (attribue par un admin, jamais par soi-meme)', () => {
   test('un utilisateur ne peut pas modifier son propre role', async () => {
@@ -135,13 +106,13 @@ describe('users : role (attribue par un admin, jamais par soi-meme)', () => {
 
   test("un admin attribue l'un des trois roles a un autre compte", async () => {
     for (const role of ['imprimerie', 'admin', 'user']) {
-      await assertSucceeds(db('admin1').doc('users/sansRole').update({ role }));
+      await assertSucceeds(act('sansRole', 'Modif Role', { role }));
     }
   });
 
   test('un admin ne modifie pas son propre role, ni un role inconnu', async () => {
-    await assertFails(db('admin1').doc('users/admin1').update({ role: 'user' }));
-    await assertFails(db('admin1').doc('users/user1').update({ role: 'superadmin' }));
+    await assertFails(act('admin1', 'Modif Role', { role: 'user' }));
+    await assertFails(act('user1', 'Modif Role', { role: 'superadmin' }));
   });
 
   test('un admin bloque ou un non-admin ne change aucun role', async () => {
@@ -154,11 +125,11 @@ describe('users : role (attribue par un admin, jamais par soi-meme)', () => {
 
 describe('users : statut', () => {
   test('un admin bloque un autre compte', async () => {
-    await assertSucceeds(db('admin1').doc('users/user1').update({ status: 'blocked' }));
+    await assertSucceeds(act('user1', 'Blocage', { status: 'blocked' }));
   });
 
   test('un admin ne se bloque pas lui-meme', async () => {
-    await assertFails(db('admin1').doc('users/admin1').update({ status: 'blocked' }));
+    await assertFails(act('admin1', 'Blocage', { status: 'blocked' }));
   });
 
   test('un statut inconnu est refuse', async () => {
@@ -179,6 +150,31 @@ describe('users : statut', () => {
   test('aucune suppression physique de profil', async () => {
     await assertFails(db('admin1').doc('users/user1').delete());
     await assertFails(db('user1').doc('users/user1').delete());
+  });
+});
+
+describe('actions admin : jamais sans trace', () => {
+  test('changement sans trace refuse', async () => {
+    const user = db('admin1').doc('users/user1');
+    await assertFails(user.update({ status: 'blocked' }));
+    await assertFails(user.update({ role: 'admin' }));
+    await assertFails(user.update({ 'stats.ocr': 0 }));
+    await assertFails(user.update({ status: 'blocked', adminLogId: 'inexistant' }));
+    await assertFails(user.update({ status: 'blocked', adminLogId: 'existant' }));
+  });
+
+  test('trace d\'une autre action ou d\'un autre compte refusee', async () => {
+    await assertFails(act('user1', 'Deblocage', { status: 'blocked' }));
+    await assertFails(act('user1', 'Blocage', { status: 'blocked' }, { refId: 'user2' }));
+    await assertFails(act('user1', 'Blocage', { status: 'blocked', role: 'admin' }));
+  });
+
+  test('une trace ne sert pas deux fois', async () => {
+    await assertSucceeds(act('user1', 'Blocage', { status: 'blocked' }));
+    await assertSucceeds(act('user1', 'Deblocage', { status: 'active' }));
+    const log = (await db('admin1').collection('activity_feed').where('action', '==', 'Blocage').get()).docs[0];
+    await assertFails(
+      db('admin1').doc('users/user1').update({ status: 'blocked', adminLogId: log.id }));
   });
 });
 
@@ -229,7 +225,7 @@ describe('users : compteurs', () => {
 
   test('un admin remet a zero les compteurs d\'un autre, sans pouvoir les augmenter', async () => {
     await assertSucceeds(
-      db('admin1').doc('users/user1').update({
+      act('user1', 'Reinitialisation Stats', {
         'stats.classement': 0,
         'stats.duplication': 0,
         'stats.ocr': 0,
@@ -237,9 +233,9 @@ describe('users : compteurs', () => {
         'stats.reimpressions': 0,
       }),
     );
-    await assertFails(db('admin1').doc('users/user2').update({ 'stats.classement': 500 }));
+    await assertFails(act('user2', 'Reinitialisation Stats', { 'stats.classement': 500 }));
     await assertFails(
-      db('admin1').doc('users/user2').update({ 'stats.impressionsConfirmees': 500 }),
+      act('user2', 'Reinitialisation Stats', { 'stats.impressionsConfirmees': 500 }),
     );
   });
 });
@@ -252,6 +248,7 @@ describe('activity_feed', () => {
     details: 'Test',
     count,
     timestamp: FieldValue.serverTimestamp(),
+    expireAt: JOURNAL_END(),
     ...extra,
   });
 

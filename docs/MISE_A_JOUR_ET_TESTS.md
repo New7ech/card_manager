@@ -27,6 +27,10 @@ de l'établissement.
 Créer également au minimum trois comptes de test : un administrateur et deux
 utilisateurs standards. Ne jamais diffuser leurs mots de passe.
 
+> **Production fermée dans cette version** : les données doivent d'abord être
+> migrées vers les organisations (lot 1G). Les commandes de production
+> ci-dessous ne s'appliquent qu'après cette migration.
+
 ## Environnements Firebase
 
 Pour éviter tout risque sur les vrais comptes, séparer les environnements :
@@ -64,16 +68,43 @@ Les parcours ci-dessous créent des données : les vérifier avec une version
 `test`, jamais avec l'APK de production. Installer cette version sur au moins un téléphone Android et
 vérifier manuellement :
 
-- l'inscription, la connexion et la déconnexion ;
+- l'arrivée avec un code d'invitation, la connexion par nom ou email, le mot de
+  passe oublié et la déconnexion ;
 - le classement de plusieurs cartes et l'ouverture du PDF A4 généré ;
 - la détection et le déplacement des doublons ;
-- la duplication d'une carte avec différents nombres de copies ;
+- la duplication d'une carte de visite avec un motif, et son refus pour une carte
+  d'étudiant déjà passée dans un lot ou dont l'identifiant est lu (Android) ;
+- l'annulation d'un lot après « Enregistrer » : motif exigé, lot visible dans
+  l'onglet admin « Contrôle » ;
+- une réimpression quand l'approbation est activée : PDF bloqué, puis approuvée
+  par un autre admin ;
+- un numéro saisi différent du numéro lu : alerte sur la carte ;
 - la lecture OCR d'un PDF lisible et le signalement des cartes non reconnues ;
 - l'affichage des statistiques dans le panneau administrateur ;
-- le blocage d'un compte de test et sa déconnexion automatique.
+- le blocage d'un compte de test et sa déconnexion automatique ;
+- l'onglet admin « Données » : changement des durées, export du fichier JSON ;
+- l'effacement d'une carte depuis « Historique », avec motif ;
+- « Supprimer mon compte » avec un compte non admin ;
+- la déconnexion puis la connexion d'un autre compte, sans redémarrer l'app ;
+- après confirmation d'un lot, « Enregistrer une copie » n'est plus proposé.
 
 Une version ne doit pas être distribuée si une régression bloque l'un de ces
 parcours principaux.
+
+## Effacement automatique des données
+
+Chaque enregistrement porte sa date de fin, mais c'est Firestore qui l'efface.
+Cela exige la formule payante **Blaze** et le déploiement des index :
+
+```powershell
+npx firebase-tools@16.0.1 deploy --only firestore:indexes --project <projet-de-test>
+```
+
+Vérifier ensuite dans la console Firebase (Firestore, « Time-to-live ») que les
+neuf collections sont actives sur le champ `expireAt`. Firestore efface en
+général dans les 24 heures après l'échéance, pas à la minute près. L'émulateur
+n'exécute pas cet effacement : l'essayer sur le projet de test, jamais sur
+`gestioncarte-8c596`.
 
 ## Numéro de version
 

@@ -28,9 +28,6 @@ enum CardDecision {
 
   /// Réimpression assumée, avec motif obligatoire inscrit dans l'audit.
   reimprimer,
-
-  /// Réservé à un futur circuit d'approbation admin (bloquant tant que présent).
-  attenteApprobation,
 }
 
 class BatchCard {
@@ -63,6 +60,25 @@ class BatchCard {
   BatchCard(this.sourcePath);
 
   bool get isRemoved => decision == CardDecision.retirer;
+
+  /// INE lu sur la carte, remplacé par un numéro saisi DIFFÉRENT : signalé à
+  /// l'opérateur et tracé dans le lot. `null` s'il n'y a pas d'écart.
+  String? get replacedReading {
+    final read = detected;
+    final typed = identifier?.value;
+    if (read == null || typed == null || identifierInput.trim().isEmpty) {
+      return null;
+    }
+    final full = read.identifier?.value;
+    return typed == read.ine || typed == full ? null : full ?? read.ine;
+  }
+
+  /// Identifiant automatique remplacé par une saisie : son historique est
+  /// vérifié aussi, sinon la carte passerait pour inédite.
+  CardIdentifier? get replacedIdentifier {
+    final automatic = automaticIdentifier;
+    return automatic == identifier ? null : automatic;
+  }
 }
 
 class StudentBatchDraft {
@@ -136,7 +152,10 @@ class StudentBatchDraft {
   /// Clés de l'historique à interroger (cartes identifiées, non retirées).
   List<String> get keysToCheck => [
     for (final card in cards)
-      if (!card.isRemoved && card.identifier != null) card.identifier!.key,
+      if (!card.isRemoved && card.identifier != null) ...[
+        card.identifier!.key,
+        ?card.replacedIdentifier?.key,
+      ],
   ];
 
   /// Applique le résultat lu sur le serveur. Une clé absente du résultat
@@ -145,7 +164,12 @@ class StudentBatchDraft {
     for (final card in cards) {
       final key = card.identifier?.key;
       if (key == null || !results.containsKey(key)) continue;
-      final entry = results[key];
+      final otherKey = card.replacedIdentifier?.key;
+      if (otherKey != null && !results.containsKey(otherKey)) continue;
+      var entry = results[key];
+      if (entry == null || entry.printCount <= 0) {
+        entry = results[otherKey] ?? entry;
+      }
       card.history = entry;
       card.historyStatus = entry == null || entry.printCount <= 0
           ? HistoryStatus.inedite
@@ -246,8 +270,6 @@ class StudentBatchDraft {
           } else if (card.decision == CardDecision.reimprimer &&
               card.reason.isEmpty) {
             issues.add('$label : motif de reimpression manquant.');
-          } else if (card.decision == CardDecision.attenteApprobation) {
-            issues.add("$label : en attente d'approbation administrateur.");
           }
       }
     }

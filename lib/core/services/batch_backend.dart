@@ -1,6 +1,12 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 
 import 'batch_state.dart';
+import 'org_paths.dart';
+import 'retention.dart';
+
+const cancelReasonRequired =
+    'Le PDF est deja sorti de l\'application : indiquez un motif '
+    "d'annulation (3 caracteres au moins).";
 
 /// Erreur métier d'une opération de lot (message affichable).
 class BatchException implements Exception {
@@ -46,17 +52,69 @@ class ChunkOutcome {
   });
 }
 
+/// Réimpressions d'un lot qui empêchent de préparer le PDF (vide si
+/// l'organisation n'exige pas d'approbation).
+class ReprintApproval {
+  /// Clés des cartes sans décision d'un admin.
+  final List<String> pending;
+
+  /// Clés des cartes refusées -> motif du refus.
+  final Map<String, String> refused;
+
+  const ReprintApproval({this.pending = const [], this.refused = const {}});
+
+  bool get isBlocked => pending.isNotEmpty || refused.isNotEmpty;
+
+  /// Une décision ne vaut que pour le motif demandé au moment où elle est
+  /// prise (miroir de reprintsApproved dans firestore.rules).
+  factory ReprintApproval.of(Map<String, dynamic> batch) {
+    final reasons = batch['reasons'] as Map? ?? {};
+    final approvals = batch['approvals'] as Map? ?? {};
+    final refusals = batch['refusals'] as Map? ?? {};
+    final pending = <String>[];
+    final refused = <String, String>{};
+    for (final entry in reasons.entries) {
+      final key = entry.key as String;
+      if (approvals[key] == entry.value) continue;
+      final refusal = refusals[key];
+      if (refusal is Map && refusal['reason'] == entry.value) {
+        refused[key] = '${refusal['note']}';
+      } else {
+        pending.add(key);
+      }
+    }
+    return ReprintApproval(pending: pending, refused: refused);
+  }
+}
+
 /// Stockage des lots. Formule gratuite (Spark) : pas de serveur applicatif,
 /// toutes les opérations sont des transactions Firestore validées par
 /// firestore.rules. Les transactions échouent hors ligne : le lot reste
 /// alors dans son dernier état enregistré sur le serveur.
 abstract class BatchBackend {
+  /// [fingerprints] : empreintes des images, mémorisées comme cartes
+  /// d'étudiant (refus d'en faire des cartes de visite).
   Future<void> submit({
     required String batchId,
     required String ownerUid,
     required String ownerName,
     required Map<String, dynamic> content,
+    List<String> fingerprints = const [],
   });
+
+  /// Trace une sortie du PDF ([channel] : enregistrement, partage, copie).
+  /// À appeler AVANT que le fichier quitte l'application.
+  Future<void> recordExport(
+    String batchId, {
+    required String channel,
+    required String uid,
+    required String username,
+  });
+
+  Future<ReprintApproval> readApproval(String batchId);
+
+  /// L'image est-elle déjà passée dans un lot de cartes d'étudiant ?
+  Future<bool> isStudentImage(String fingerprint);
 
   Future<void> setStatus(
     String batchId, {
@@ -80,6 +138,8 @@ abstract class BatchBackend {
 
   Future<void> recordDuplication({
     required int copies,
+    required String fingerprint,
+    required String reason,
     required String uid,
     required String username,
   });
@@ -100,8 +160,30 @@ class FirestoreBatchBackend implements BatchBackend {
 
   FirebaseFirestore get _db => FirebaseFirestore.instance;
 
-  DocumentReference<Map<String, dynamic>> _batch(String id) =>
-      _db.collection('batches').doc(id);
+  OrgPaths get _org => OrgPaths.current;
+
+  JsonDocument _batch(String id) => _org.batches.doc(id);
+
+  /// Transaction qui garde le motif d'un refus : sur le web, Firestore ne
+  /// rend pas l'exception Dart telle quelle.
+  Future<T> _transaction<T>(Future<T> Function(Transaction tx) body) async {
+    BatchException? refused;
+    try {
+      return await _db.runTransaction((tx) async {
+        refused = null;
+        try {
+          return await body(tx);
+        } on BatchException catch (e) {
+          refused = e;
+          rethrow;
+        }
+      }, timeout: _timeout);
+    } catch (_) {
+      final reason = refused;
+      if (reason != null) throw reason;
+      rethrow;
+    }
+  }
 
   @override
   Future<void> submit({
@@ -109,10 +191,14 @@ class FirestoreBatchBackend implements BatchBackend {
     required String ownerUid,
     required String ownerName,
     required Map<String, dynamic> content,
+    List<String> fingerprints = const [],
   }) {
-    return _db.runTransaction((tx) async {
+    return _transaction((tx) async {
       final ref = _batch(batchId);
       final snap = await tx.get(ref);
+      final periods = await RetentionPeriods.read(tx, _org);
+      final cardsExpireAt =
+          snap.data()?['cardsExpireAt'] as Timestamp? ?? periods.cardEnd;
       if (snap.exists) {
         // Lot déjà connu du serveur (nouvelle validation ou réponse perdue).
         final status = snap.data()?['status'];
@@ -134,12 +220,85 @@ class FirestoreBatchBackend implements BatchBackend {
           'status': BatchStatus.controle.value,
           'confirmedKeys': <String>[],
           'confirmedCount': 0,
+          'exportCount': 0,
+          'exportedKeys': <String>[],
+          'exportedSha256': '',
+          'toReview': false,
+          'lateReasons': false,
+          'approvals': <String, dynamic>{},
+          'refusals': <String, dynamic>{},
+          'expireAt': periods.journalEnd,
+          'cardsExpireAt': cardsExpireAt,
           'createdAt': FieldValue.serverTimestamp(),
           'updatedAt': FieldValue.serverTimestamp(),
         });
       }
-    }, timeout: _timeout);
+      for (final fingerprint in fingerprints.toSet()) {
+        tx.set(_org.studentImages.doc(fingerprint), {
+          'batchId': batchId,
+          'createdAt': FieldValue.serverTimestamp(),
+          'expireAt': cardsExpireAt,
+        });
+      }
+    });
   }
+
+  @override
+  Future<void> recordExport(
+    String batchId, {
+    required String channel,
+    required String uid,
+    required String username,
+  }) {
+    return _transaction((tx) async {
+      final ref = _batch(batchId);
+      final b = (await tx.get(ref)).data();
+      if (b == null) throw const BatchException('Lot introuvable.');
+      final event = _org.exportEvents.doc();
+      tx.set(event, {
+        'batchId': batchId,
+        'operatorUid': uid,
+        'operatorName': username,
+        'channel': channel,
+        'cardCount': b['cardCount'],
+        'pdfSha256': b['pdfSha256'],
+        'expireAt': b['expireAt'],
+        'createdAt': FieldValue.serverTimestamp(),
+      });
+      tx.update(ref, {
+        'exportCount': (b['exportCount'] as num).toInt() + 1,
+        'exportedKeys': {
+          ...List<String>.from(b['exportedKeys'] as List),
+          ...List<String>.from(b['itemKeys'] as List),
+        }.toList(),
+        'exportedSha256': b['pdfSha256'],
+        'lastExportId': event.id,
+        'lastExportedAt': FieldValue.serverTimestamp(),
+        'toReview': true,
+        'updatedAt': FieldValue.serverTimestamp(),
+      });
+    });
+  }
+
+  @override
+  Future<ReprintApproval> readApproval(String batchId) async {
+    const server = GetOptions(source: Source.server);
+    final batch = (await _batch(batchId).get(server)).data();
+    if (batch == null || (batch['reasons'] as Map? ?? {}).isEmpty) {
+      return const ReprintApproval();
+    }
+    final org = (await _org.organisation.get(server)).data();
+    return org?['reprintApproval'] == true
+        ? ReprintApproval.of(batch)
+        : const ReprintApproval();
+  }
+
+  @override
+  Future<bool> isStudentImage(String fingerprint) async =>
+      (await _org.studentImages
+              .doc(fingerprint)
+              .get(const GetOptions(source: Source.server)))
+          .exists;
 
   @override
   Future<void> setStatus(
@@ -148,7 +307,7 @@ class FirestoreBatchBackend implements BatchBackend {
     required BatchStatus to,
     Map<String, dynamic> extra = const {},
   }) {
-    return _db.runTransaction((tx) async {
+    return _transaction((tx) async {
       final ref = _batch(batchId);
       final snap = await tx.get(ref);
       final current = snap.data()?['status'] as String?;
@@ -158,12 +317,17 @@ class FirestoreBatchBackend implements BatchBackend {
           '(${BatchStatus.tryParse(current)?.label ?? 'introuvable'}).',
         );
       }
+      if (to == BatchStatus.annule &&
+          (snap.data()?['exportCount'] as num? ?? 0) > 0 &&
+          '${extra['cancelReason'] ?? ''}'.trim().length < 3) {
+        throw const BatchException(cancelReasonRequired);
+      }
       tx.update(ref, {
         ...extra,
         'status': to.value,
         'updatedAt': FieldValue.serverTimestamp(),
       });
-    }, timeout: _timeout);
+    });
   }
 
   @override
@@ -172,7 +336,7 @@ class FirestoreBatchBackend implements BatchBackend {
     required String actorUid,
     int maxCards = maxCardsPerChunk,
   }) {
-    return _db.runTransaction((tx) async {
+    return _transaction((tx) async {
       final batchRef = _batch(batchId);
       final batchSnap = await tx.get(batchRef);
       final b = batchSnap.data();
@@ -196,8 +360,7 @@ class FirestoreBatchBackend implements BatchBackend {
 
       // Lectures (toutes avant les écritures).
       final cardSnaps = [
-        for (final key in pending)
-          await tx.get(_db.collection('cards').doc(key)),
+        for (final key in pending) await tx.get(_org.cards.doc(key)),
       ];
 
       String valueOf(String key) =>
@@ -232,7 +395,7 @@ class FirestoreBatchBackend implements BatchBackend {
         final before = (card?['printCount'] as num?)?.toInt() ?? 0;
         final reprint = before > 0;
         if (reprint) reprints++;
-        tx.set(_db.collection('cards').doc(key), {
+        tx.set(_org.cards.doc(key), {
           'idType': items.firstWhere((it) => it['key'] == key)['idType'],
           'printCount': before + 1,
           if (card == null)
@@ -244,8 +407,9 @@ class FirestoreBatchBackend implements BatchBackend {
           'lastPrintedByName': b['ownerName'],
           'lastBatchId': batchId,
           'hasOperator': true,
+          'expireAt': b['cardsExpireAt'],
         });
-        tx.set(_db.collection('print_events').doc('${batchId}_$key'), {
+        tx.set(_org.printEvents.doc('${batchId}_$key'), {
           'batchId': batchId,
           'cardKey': key,
           'idType': items.firstWhere((it) => it['key'] == key)['idType'],
@@ -257,6 +421,7 @@ class FirestoreBatchBackend implements BatchBackend {
           'operatorName': b['ownerName'],
           'confirmedByUid': actorUid,
           'createdAt': now,
+          'expireAt': b['expireAt'],
         });
       }
 
@@ -271,16 +436,25 @@ class FirestoreBatchBackend implements BatchBackend {
         'updatedAt': now,
         if (complete) 'confirmedAt': now,
         if (complete) 'confirmedByUid': actorUid,
+        // Reste à vérifier par un admin (miroir de confirmChunkOk).
+        if (complete)
+          'toReview':
+              !allConfirmed.toSet().containsAll(
+                List<String>.from(b['exportedKeys'] as List),
+              ) ||
+              b['lateReasons'] == true ||
+              b['mismatchCount'] != 0,
       });
       if (complete) {
         // Rapport d'audit : même transaction que la confirmation complète.
-        tx.set(_db.collection('reports').doc('${batchId}_audit'), {
+        tx.set(_org.reports.doc('${batchId}_audit'), {
           'batchId': batchId,
           'kind': 'audit',
           'ownerUid': b['ownerUid'],
           'ownerName': b['ownerName'],
           'createdByUid': actorUid,
           'createdAt': now,
+          'expireAt': b['expireAt'],
           'seenBy': <String>[],
         });
       }
@@ -293,12 +467,12 @@ class FirestoreBatchBackend implements BatchBackend {
         statusBefore: statusBefore,
         cardCount: itemKeys.length,
       );
-    }, timeout: _timeout);
+    });
   }
 
   @override
   Future<void> addReasons(String batchId, Map<String, String> added) {
-    return _db.runTransaction((tx) async {
+    return _transaction((tx) async {
       final ref = _batch(batchId);
       final snap = await tx.get(ref);
       final reasons = Map<String, dynamic>.from(
@@ -313,10 +487,11 @@ class FirestoreBatchBackend implements BatchBackend {
       final data = <Object, Object?>{
         for (final e in fresh.entries) FieldPath(['reasons', e.key]): e.value,
         'reprintCount': reasons.length + fresh.length,
+        'lateReasons': true,
         'updatedAt': FieldValue.serverTimestamp(),
       };
       tx.update(ref, data);
-    }, timeout: _timeout);
+    });
   }
 
   @override
@@ -329,8 +504,8 @@ class FirestoreBatchBackend implements BatchBackend {
 
   @override
   Future<bool> publishFinalReport(String batchId, {required String actorUid}) {
-    return _db.runTransaction((tx) async {
-      final reportRef = _db.collection('reports').doc('${batchId}_final');
+    return _transaction((tx) async {
+      final reportRef = _org.reports.doc('${batchId}_final');
       final existing = await tx.get(reportRef);
       if (existing.exists) return false;
       final batch = (await tx.get(_batch(batchId))).data();
@@ -342,38 +517,46 @@ class FirestoreBatchBackend implements BatchBackend {
         'ownerName': batch['ownerName'],
         'createdByUid': actorUid,
         'createdAt': FieldValue.serverTimestamp(),
+        'expireAt': batch['expireAt'],
         'seenBy': <String>[],
       });
       return true;
-    }, timeout: _timeout);
+    });
   }
 
   @override
   Future<void> recordDuplication({
     required int copies,
+    required String fingerprint,
+    required String reason,
     required String uid,
     required String username,
   }) {
-    final eventRef = _db.collection('duplication_events').doc();
+    final eventRef = _org.duplicationEvents.doc();
     // Transaction (et non écriture simple) : échoue hors ligne au lieu
     // d'être mise en file, pour ne jamais générer de PDF non tracé.
-    return _db.runTransaction((tx) async {
+    return _transaction((tx) async {
+      final end = (await RetentionPeriods.read(tx, _org)).journalEnd;
       tx.set(eventRef, {
+        'expireAt': end,
         'operatorUid': uid,
         'operatorName': username,
         'copies': copies,
+        'fingerprint': fingerprint,
+        'reason': reason,
         'createdAt': FieldValue.serverTimestamp(),
       });
-      tx.set(_db.collection('activity_feed').doc(), {
+      tx.set(_org.activityFeed.doc(), {
+        'expireAt': end,
         'userId': uid,
         'username': username,
         'action': 'Duplication',
-        'details': "Generation de PDF avec $copies copies d'une carte.",
+        'details': '$copies copies d\'une carte de visite - motif : $reason',
         'count': copies,
         'timestamp': FieldValue.serverTimestamp(),
         'refId': eventRef.id,
       });
-    }, timeout: _timeout);
+    });
   }
 
   @override
@@ -383,7 +566,11 @@ class FirestoreBatchBackend implements BatchBackend {
     required String uid,
     required String username,
   }) async {
-    await _db.collection('activity_feed').add({
+    final periods = RetentionPeriods.fromOrganisation(
+      (await _org.organisation.get()).data(),
+    );
+    await _org.activityFeed.add({
+      'expireAt': periods.journalEnd,
       'userId': uid,
       'username': username,
       'action': 'Impression',

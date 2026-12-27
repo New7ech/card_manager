@@ -82,6 +82,24 @@ void main() {
   });
 
   group('StudentDraftStore', () {
+    test('un autre compte ne voit ni n\'efface le brouillon', () async {
+      final a = StudentDraftStore(() async => tempDir, account: 'uid-a');
+      final b = StudentDraftStore(() async => tempDir, account: 'uid-b');
+      await a.save(
+        StudentBatchDraft(sourcePaths: files.map((f) => f.path).toList()),
+      );
+      expect(await b.load(), isNull);
+      await b.clear();
+      expect((await a.load())!.sourcePaths, hasLength(files.length));
+    });
+
+    test('le magasin suit le compte connecte', () {
+      final current = StudentDraftStore.instance;
+      expect(StudentDraftStore.instance, same(current));
+      AuthService.instance.setCurrentUserForTest(null);
+      expect(StudentDraftStore.instance, isNot(same(current)));
+    });
+
     test('sauvegarde et reprise : identifiants et retraits conserves, '
         'historique a revérifier', () async {
       final draft = StudentBatchDraft(
@@ -160,6 +178,17 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 300));
     });
     await tester.pump();
+    // Poste chargé : attend la fin réelle des lectures de fichiers.
+    for (
+      var i = 0;
+      i < 100 && find.bySubtype<ProgressIndicator>().evaluate().isNotEmpty;
+      i++
+    ) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pump();
+    }
   }
 
   Future<void> tapAndSettle(WidgetTester tester, String label) async {
@@ -408,8 +437,19 @@ void main() {
       );
       await settle(tester);
 
-      // L'utilisateur annule la fenêtre : rien ne change.
+      // Hors ligne : la sortie ne peut pas être tracée, la fenêtre ne
+      // s'ouvre même pas.
+      picker.answer = '${tempDir.path}/interdit.pdf';
+      backend.offline = true;
       await tapAndSettle(tester, 'Enregistrer');
+      expect(picker.savedBytes, isNull);
+      backend.offline = false;
+      picker.answer = null;
+
+      // L'utilisateur annule la fenêtre : le lot ne change pas, mais la
+      // demande de sortie est déjà tracée.
+      await tapAndSettle(tester, 'Enregistrer');
+      expect(backend.exports, hasLength(1));
       expect(find.textContaining('Etat du lot : PDF prepare'), findsOneWidget);
       expect(backend.batches['lot-1']!['status'], 'pdf_prepare');
 

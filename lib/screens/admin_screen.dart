@@ -1,10 +1,14 @@
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import '../core/services/database_service.dart';
-import '../core/services/retention_service.dart';
+import '../core/services/admin_actions.dart';
 import '../core/services/auth_service.dart';
+import '../core/services/org_paths.dart';
 import '../core/services/role_policy.dart';
+import 'admin_control_tab.dart';
+import 'admin_data_tab.dart';
 import 'admin_history_tab.dart';
+import 'admin_invitations_tab.dart';
 import 'admin_reports_tab.dart';
 
 class _DashboardUserStats {
@@ -51,12 +55,12 @@ class AdminScreen extends StatefulWidget {
 }
 
 class _AdminScreenState extends State<AdminScreen> {
-  @override
-  void initState() {
-    super.initState();
-    // Rétention (4 mois) : purge faite par l'app d'un admin, sans serveur.
-    RetentionService.instance.purgeExpiredOncePerSession();
-  }
+  final OrgPaths _org = OrgPaths.current;
+
+  /// Fenêtre du tableau de bord (4 mois) : borne aussi le nombre de lectures.
+  final Timestamp _since = Timestamp.fromDate(
+    DateTime.now().subtract(const Duration(days: 121)),
+  );
 
   void _showSnackBar(String message, {bool isError = false}) {
     ScaffoldMessenger.of(context).showSnackBar(
@@ -71,8 +75,7 @@ class _AdminScreenState extends State<AdminScreen> {
 
   // --- ACTIONS UTILISATEUR ---
 
-  CollectionReference<Map<String, dynamic>> get _usersCollection =>
-      FirebaseFirestore.instance.collection('users');
+  JsonCollection get _usersCollection => _org.members;
 
   // Contrôle de rôle en tête de chaque action d'administration (en plus des
   // règles Firestore qui refusent ces écritures à un non-admin).
@@ -89,14 +92,10 @@ class _AdminScreenState extends State<AdminScreen> {
   Future<void> _handleUnblockUser(User user) async {
     if (!_ensureAdmin()) return;
     try {
-      await _usersCollection.doc(user.id).update({'status': 'active'});
+      await AdminActions.setMemberStatus(user.id, user.username, 'active');
       final details = 'Deblocage de l\'utilisateur : ${user.username}';
       await DatabaseService.instance.logActivity(
         AuthService.instance.currentUser?.username ?? 'admin',
-        'Deblocage',
-        details,
-      );
-      await AuthService.instance.logAdminActionToFirestore(
         'Deblocage',
         details,
       );
@@ -119,14 +118,13 @@ class _AdminScreenState extends State<AdminScreen> {
       return;
     }
     try {
-      await _usersCollection.doc(user.id).update({'status': 'blocked'});
+      await AdminActions.setMemberStatus(user.id, user.username, 'blocked');
       final details = 'Blocage de l\'utilisateur : ${user.username}';
       await DatabaseService.instance.logActivity(
         AuthService.instance.currentUser?.username ?? 'admin',
         'Blocage',
         details,
       );
-      await AuthService.instance.logAdminActionToFirestore('Blocage', details);
       _showSnackBar("Utilisateur '${user.username}' bloque.");
     } catch (_) {
       _showSnackBar("Impossible de bloquer '${user.username}'.", isError: true);
@@ -205,7 +203,9 @@ class _AdminScreenState extends State<AdminScreen> {
       builder: (ctx) => AlertDialog(
         title: const Text('Confirmer la suppression'),
         content: Text(
-          "Voulez-vous vraiment supprimer l'utilisateur '${user.username}' ?",
+          "Supprimer l'utilisateur '${user.username}' ? Son email est efface "
+          'et sa fiche expire avec les journaux. Son nom reste sur les '
+          "impressions deja tracees jusqu'a leur echeance.",
         ),
         actions: [
           TextButton(
@@ -223,14 +223,10 @@ class _AdminScreenState extends State<AdminScreen> {
 
     if (confirm == true) {
       try {
-        await _usersCollection.doc(user.id).update({'status': 'deleted'});
+        await AdminActions.setMemberStatus(user.id, user.username, 'deleted');
         final details = 'Suppression de l\'utilisateur : ${user.username}';
         await DatabaseService.instance.logActivity(
           AuthService.instance.currentUser?.username ?? 'admin',
-          'Suppression',
-          details,
-        );
-        await AuthService.instance.logAdminActionToFirestore(
           'Suppression',
           details,
         );
@@ -269,20 +265,10 @@ class _AdminScreenState extends State<AdminScreen> {
 
     if (confirm == true) {
       try {
-        await _usersCollection.doc(user.id).update({
-          'stats.classement': 0,
-          'stats.duplication': 0,
-          'stats.ocr': 0,
-          'stats.impressionsConfirmees': 0,
-          'stats.reimpressions': 0,
-        });
+        await AdminActions.resetStats(user.id, user.username);
         final details = 'Compteurs remis a zero pour ${user.username}';
         await DatabaseService.instance.logActivity(
           AuthService.instance.currentUser?.username ?? 'admin',
-          'Reinitialisation Stats',
-          details,
-        );
-        await AuthService.instance.logAdminActionToFirestore(
           'Reinitialisation Stats',
           details,
         );
@@ -303,7 +289,7 @@ class _AdminScreenState extends State<AdminScreen> {
     final primary = Theme.of(context).colorScheme.primary;
 
     return DefaultTabController(
-      length: 5,
+      length: 8,
       child: Scaffold(
         appBar: AppBar(
           title: const Text('Panneau d\'Administration'),
@@ -317,7 +303,10 @@ class _AdminScreenState extends State<AdminScreen> {
             tabs: [
               Tab(icon: Icon(Icons.dashboard_rounded), text: 'Tableau de bord'),
               Tab(icon: Icon(Icons.people), text: 'Utilisateurs'),
+              Tab(icon: Icon(Icons.person_add_alt), text: 'Invitations'),
+              Tab(icon: Icon(Icons.rule), text: 'Controle'),
               Tab(icon: Icon(Icons.manage_search), text: 'Historique'),
+              Tab(icon: Icon(Icons.folder_shared), text: 'Donnees'),
               Tab(icon: Icon(Icons.outgoing_mail), text: 'Rapports'),
               Tab(icon: Icon(Icons.history), text: 'Journal'),
             ],
@@ -329,7 +318,10 @@ class _AdminScreenState extends State<AdminScreen> {
             children: [
               _buildDashboardTab(),
               _buildUsersTab(),
+              const AdminInvitationsTab(),
+              const AdminControlTab(),
               const AdminHistoryTab(),
+              const AdminDataTab(),
               const AdminReportsTab(),
               _buildLogsTab(),
             ],
@@ -360,18 +352,18 @@ class _AdminScreenState extends State<AdminScreen> {
         }
 
         // Impressions et duplications : calculées à partir des lots confirmés
-        // et du journal (4 derniers mois, rétention), jamais de compteurs
+        // et du journal (4 derniers mois), jamais de compteurs
         // modifiables par les appareils.
         final users = snapshot.data!.docs;
         return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-          stream: FirebaseFirestore.instance
-              .collection('batches')
+          stream: _org.batches
               .where('status', isEqualTo: 'impression_confirmee')
+              .where('confirmedAt', isGreaterThanOrEqualTo: _since)
               .snapshots(),
           builder: (context, batchSnapshot) =>
               StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-                stream: FirebaseFirestore.instance
-                    .collection('duplication_events')
+                stream: _org.duplicationEvents
+                    .where('createdAt', isGreaterThanOrEqualTo: _since)
                     .snapshots(),
                 builder: (context, dupSnapshot) => _buildDashboardBody(
                   _dashboardStats(
@@ -589,8 +581,7 @@ class _AdminScreenState extends State<AdminScreen> {
 
   Widget _buildRecentActivitiesSection() {
     return StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-      stream: FirebaseFirestore.instance
-          .collection('activity_feed')
+      stream: _org.activityFeed
           .orderBy('timestamp', descending: true)
           .limit(20)
           .snapshots(),
@@ -1056,6 +1047,7 @@ class _AdminScreenState extends State<AdminScreen> {
       role: data['role']?.toString() ?? '',
       status: data['status']?.toString() ?? '',
       createdAt: _readFirestoreDate(data['createdAt']),
+      orgId: _org.orgId,
     );
   }
 

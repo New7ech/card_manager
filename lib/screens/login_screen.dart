@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../core/services/app_environment.dart';
 import '../core/services/auth_service.dart';
+import '../core/services/last_organisation.dart';
 import 'register_screen.dart';
 
 class LoginScreenNotice {
@@ -27,14 +28,25 @@ class LoginScreen extends StatefulWidget {
 class _LoginScreenState extends State<LoginScreen> {
   final _formKey = GlobalKey<FormState>();
   final _usernameController = TextEditingController();
+  final _organisationController = TextEditingController();
   final _passwordController = TextEditingController();
 
   bool _isLoading = false;
   bool _obscurePassword = true;
 
+  // Un email suffit ; un nom d'utilisateur n'est unique que dans son
+  // organisation.
+  bool get _usesEmail => _usernameController.text.contains('@');
+
   @override
   void initState() {
     super.initState();
+    _usernameController.addListener(() => setState(() {}));
+    LastOrganisation.read().then((orgId) {
+      if (mounted && _organisationController.text.isEmpty) {
+        _organisationController.text = orgId;
+      }
+    });
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
 
@@ -48,6 +60,7 @@ class _LoginScreenState extends State<LoginScreen> {
   @override
   void dispose() {
     _usernameController.dispose();
+    _organisationController.dispose();
     _passwordController.dispose();
     super.dispose();
   }
@@ -59,16 +72,16 @@ class _LoginScreenState extends State<LoginScreen> {
       _isLoading = true;
     });
 
-    final username = _usernameController.text.trim();
-    final password = _passwordController.text;
+    final result = await AuthService.instance.login(
+      identifier: _usernameController.text,
+      orgId: _organisationController.text,
+      password: _passwordController.text,
+    );
 
-    final result = await AuthService.instance.login(username, password);
-
+    if (!mounted) return;
     setState(() {
       _isLoading = false;
     });
-
-    if (!mounted) return;
 
     if (result.success) {
       Navigator.of(context).popUntil((route) => route.isFirst);
@@ -96,11 +109,51 @@ class _LoginScreenState extends State<LoginScreen> {
     }
   }
 
-  void _showSnackBar(String message) {
+  Future<void> _handleForgottenPassword() async {
+    final controller = TextEditingController(
+      text: _usesEmail ? _usernameController.text.trim() : '',
+    );
+    final email = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Mot de passe oublié'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Text(
+              "Saisissez l'email de votre compte. Si votre compte n'a pas "
+              "d'email, demandez une nouvelle invitation à votre "
+              'administrateur.',
+            ),
+            TextField(
+              controller: controller,
+              keyboardType: TextInputType.emailAddress,
+              decoration: const InputDecoration(labelText: 'Email'),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Annuler'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, controller.text),
+            child: const Text('Envoyer'),
+          ),
+        ],
+      ),
+    );
+    if (email == null) return;
+    final result = await AuthService.instance.sendPasswordReset(email);
+    if (mounted) _showSnackBar(result.message, isError: !result.success);
+  }
+
+  void _showSnackBar(String message, {bool isError = true}) {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(message),
-        backgroundColor: Colors.red.shade800,
+        backgroundColor: isError ? Colors.red.shade800 : Colors.green.shade800,
         behavior: SnackBarBehavior.floating,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
       ),
@@ -177,7 +230,7 @@ class _LoginScreenState extends State<LoginScreen> {
                           TextFormField(
                             controller: _usernameController,
                             decoration: InputDecoration(
-                              labelText: "Nom d'utilisateur",
+                              labelText: "Nom d'utilisateur ou email",
                               prefixIcon: const Icon(Icons.person_outline),
                               border: OutlineInputBorder(
                                 borderRadius: BorderRadius.circular(16),
@@ -188,6 +241,25 @@ class _LoginScreenState extends State<LoginScreen> {
                                 : null,
                           ),
                           const SizedBox(height: 16),
+                          if (!_usesEmail) ...[
+                            TextFormField(
+                              controller: _organisationController,
+                              autocorrect: false,
+                              decoration: InputDecoration(
+                                labelText: 'Organisation',
+                                helperText:
+                                    "Début du code d'invitation, avant « / »",
+                                prefixIcon: const Icon(Icons.apartment),
+                                border: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(16),
+                                ),
+                              ),
+                              validator: (v) => v!.trim().isEmpty
+                                  ? 'Saisissez votre organisation'
+                                  : null,
+                            ),
+                            const SizedBox(height: 16),
+                          ],
                           TextFormField(
                             controller: _passwordController,
                             obscureText: _obscurePassword,
@@ -214,7 +286,16 @@ class _LoginScreenState extends State<LoginScreen> {
                                 ? 'Saisissez votre mot de passe'
                                 : null,
                           ),
-                          const SizedBox(height: 24),
+                          Align(
+                            alignment: Alignment.centerRight,
+                            child: TextButton(
+                              onPressed: _isLoading
+                                  ? null
+                                  : _handleForgottenPassword,
+                              child: const Text('Mot de passe oublié ?'),
+                            ),
+                          ),
+                          const SizedBox(height: 8),
                           SizedBox(
                             width: double.infinity,
                             height: 52,
@@ -266,21 +347,13 @@ class _LoginScreenState extends State<LoginScreen> {
                             ),
                           ],
                           const SizedBox(height: 16),
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: [
-                              const Text("Pas de compte ?"),
-                              TextButton(
-                                onPressed: () {
-                                  Navigator.of(context).push(
-                                    MaterialPageRoute(
-                                      builder: (_) => const RegisterScreen(),
-                                    ),
-                                  );
-                                },
-                                child: const Text("Créer un compte"),
+                          TextButton(
+                            onPressed: () => Navigator.of(context).push(
+                              MaterialPageRoute(
+                                builder: (_) => const RegisterScreen(),
                               ),
-                            ],
+                            ),
+                            child: const Text("J'ai une invitation"),
                           ),
                         ],
                       ),

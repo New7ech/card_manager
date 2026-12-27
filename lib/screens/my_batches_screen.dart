@@ -2,12 +2,15 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 
 import 'conflict_reasons_dialog.dart';
+import 'reason_dialog.dart';
 
 import '../core/services/auth_service.dart';
 import '../core/services/batch_service.dart';
 import '../core/services/batch_state.dart';
 import '../core/services/card_identifier.dart';
 import '../core/services/database_service.dart';
+import '../core/services/org_paths.dart';
+import '../core/services/private_pdfs.dart';
 import '../core/services/role_policy.dart';
 
 /// Lots de l'opérateur non terminés : permet de confirmer plus tard
@@ -20,6 +23,7 @@ class MyBatchesScreen extends StatefulWidget {
 }
 
 class _MyBatchesScreenState extends State<MyBatchesScreen> {
+  final OrgPaths _org = OrgPaths.current;
   bool _isBusy = false;
 
   void _showSnackBar(String message, {bool isError = false}) {
@@ -103,6 +107,7 @@ class _MyBatchesScreenState extends State<MyBatchesScreen> {
             '${result.reprints} reimpression(s).',
         count: result.printed,
       );
+      await PrivatePdfs.instance.deleteForBatch(batchId);
       _showSnackBar('Impression confirmee : ${result.printed} carte(s).');
     });
 
@@ -122,12 +127,23 @@ class _MyBatchesScreenState extends State<MyBatchesScreen> {
   }
 
   Future<void> _cancel(String batchId, BatchStatus status) async {
-    final sure = await _ask('Annuler le lot', 'Le lot sera annule.');
-    if (!sure) return;
-    await _run(
-      () =>
-          BatchService.instance.transition(batchId, status, BatchStatus.annule),
+    final reason = await askReason(
+      context,
+      title: 'Annuler le lot',
+      hint: 'Motif (obligatoire si le PDF est sorti)',
+      cancelLabel: 'Retour',
+      confirmLabel: 'Annuler le lot',
     );
+    if (reason == null) return;
+    await _run(() async {
+      await BatchService.instance.transition(
+        batchId,
+        status,
+        BatchStatus.annule,
+        reason: reason,
+      );
+      await PrivatePdfs.instance.deleteForBatch(batchId);
+    });
   }
 
   @override
@@ -136,10 +152,7 @@ class _MyBatchesScreenState extends State<MyBatchesScreen> {
     return Scaffold(
       appBar: AppBar(title: const Text('Mes lots en cours')),
       body: StreamBuilder<QuerySnapshot<Map<String, dynamic>>>(
-        stream: FirebaseFirestore.instance
-            .collection('batches')
-            .where('ownerUid', isEqualTo: uid)
-            .snapshots(),
+        stream: _org.batches.where('ownerUid', isEqualTo: uid).snapshots(),
         builder: (context, snapshot) {
           if (snapshot.hasError) {
             return const Center(child: Text('Impossible de charger les lots.'));
