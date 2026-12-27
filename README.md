@@ -22,6 +22,9 @@ génération d'un APK signé et la diffusion aux utilisateurs.
 Migration des données, retour arrière, sauvegardes et plantages :
 [guide d'exploitation](docs/EXPLOITATION.md).
 
+Essai complet sur un vrai téléphone avec un projet Firebase de test :
+[guide pas à pas](docs/ESSAI_TELEPHONE.md).
+
 ## Environnements
 
 L'environnement est choisi à la compilation avec `--dart-define=CARD_ENV=...`.
