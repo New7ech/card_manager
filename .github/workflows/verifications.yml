@@ -35,7 +35,7 @@ jobs:
       - run: flutter test
 
   regles:
-    name: Règles Firestore
+    name: Règles Firestore et migration
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:

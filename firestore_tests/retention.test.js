@@ -142,7 +142,7 @@ describe('duree de conservation', () => {
     const config = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'firestore.indexes.json'), 'utf8'));
     const ttl = config.fieldOverrides
       .filter((f) => f.ttl === true && f.fieldPath === 'expireAt').map((f) => f.collectionGroup).sort();
-    assert.deepEqual(ttl, ['activity_feed', 'batches', 'cards', 'duplication_events', 'export_events',
+    assert.deepEqual(ttl, ['activity_feed', 'batches', 'cards', 'crash_reports', 'duplication_events', 'export_events',
       'members', 'print_events', 'reports', 'student_images']);
   });
 });

@@ -4,7 +4,7 @@ service cloud.firestore {
 
     // Règles multi-organisations. ATTENTION : ne pas les publier dans le
     // projet gestioncarte-8c596, dont les données sont encore à la racine :
-    // l'application en service perdrait tout accès (migration : lot 1G).
+    // l'application en service perdrait tout accès (docs/EXPLOITATION.md).
     //
     // Principe : l'organisation est dans le CHEMIN (orgs/{orgId}/…) et les
     // droits viennent de orgs/{orgId}/members/{uid}. Sans fiche de membre
@@ -45,6 +45,31 @@ service cloud.firestore {
       allow update: if isOwner(userId)
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastLoginAt'])
         && request.resource.data.lastLoginAt == request.time;
+    }
+
+    // ── crash_reports/{uid}_{jour}_{0-9} : erreurs imprévues de l'app ─────
+    // Dix par compte et par jour au plus. Ni message d'erreur ni donnée de
+    // client : miroir de lib/core/services/crash_reporter.dart.
+
+    match /crash_reports/{reportId} {
+      allow create: if isSignedIn()
+        && request.resource.data.keys().hasOnly(['type', 'code', 'stack', 'version', 'environment',
+                                                 'platform', 'slot', 'createdAt', 'expireAt'])
+        && request.resource.data.slot is int
+        && request.resource.data.slot >= 0 && request.resource.data.slot <= 9
+        && reportId == request.auth.uid + '_' + string(request.time.toMillis() / 86400000)
+                       + '_' + string(request.resource.data.slot)
+        && request.resource.data.type is string && request.resource.data.type.size() <= 100
+        && request.resource.data.code is string && request.resource.data.code.matches('^[a-z-]{0,41}$')
+        && request.resource.data.stack is string && request.resource.data.stack.size() <= 2000
+        && request.resource.data.version is string && request.resource.data.version.size() <= 20
+        && request.resource.data.environment is string && request.resource.data.environment.size() <= 20
+        && request.resource.data.platform is string && request.resource.data.platform.size() <= 20
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.expireAt > request.time + duration.value(89, 'd')
+        && request.resource.data.expireAt < request.time + duration.value(91, 'd');
+      allow get: if isPlatformAdmin();
+      allow list: if isPlatformAdmin() && bounded();
     }
 
     // ── orgs/{orgId} ─────────────────────────────────────────────────────

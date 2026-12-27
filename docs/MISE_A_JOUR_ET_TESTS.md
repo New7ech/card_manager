@@ -28,7 +28,7 @@ Créer également au minimum trois comptes de test : un administrateur et deux
 utilisateurs standards. Ne jamais diffuser leurs mots de passe.
 
 > **Production fermée dans cette version** : les données doivent d'abord être
-> migrées vers les organisations (lot 1G). Les commandes de production
+> migrées vers les organisations ([procédure](EXPLOITATION.md)). Les commandes de production
 > ci-dessous ne s'appliquent qu'après cette migration.
 
 ## Environnements Firebase
@@ -103,7 +103,7 @@ npx firebase-tools@16.0.1 deploy --only firestore:indexes --project <projet-de-t
 ```
 
 Vérifier ensuite dans la console Firebase (Firestore, « Time-to-live ») que les
-neuf collections sont actives sur le champ `expireAt`. Firestore efface en
+dix collections sont actives sur le champ `expireAt`. Firestore efface en
 général dans les 24 heures après l'échéance, pas à la minute près. L'émulateur
 n'exécute pas cet effacement : l'essayer sur le projet de test, jamais sur
 `gestioncarte-8c596`.

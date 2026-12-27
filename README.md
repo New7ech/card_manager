@@ -19,6 +19,9 @@ consulter [le guide de tests et de mise à jour](docs/MISE_A_JOUR_ET_TESTS.md).
 Il décrit les données fictives à préparer, les vérifications à réaliser, la
 génération d'un APK signé et la diffusion aux utilisateurs.
 
+Migration des données, retour arrière, sauvegardes et plantages :
+[guide d'exploitation](docs/EXPLOITATION.md).
+
 ## Environnements
 
 L'environnement est choisi à la compilation avec `--dart-define=CARD_ENV=...`.
@@ -30,7 +33,7 @@ L'environnement est choisi à la compilation avec `--dart-define=CARD_ENV=...`.
 | `production` | Vraies données | **Fermée** dans cette version |
 
 La production s'ouvrira après la migration des données vers les organisations
-(lot 1G) : d'ici là, `CARD_ENV=production` refuse de démarrer. Une version
+([procédure](docs/EXPLOITATION.md)) : d'ici là, `CARD_ENV=production` refuse de démarrer. Une version
 `--release` sans environnement est refusée.
 
 ## Développer sur l'émulateur
@@ -110,7 +113,8 @@ envoi de branche (`.github/workflows/verifications.yml`).
 
 Ne publiez ni application ni règles depuis cette version dans le projet actuel :
 ses données n'ont pas encore la structure par organisation. Les corrections
-urgentes partent de `main`. Les commandes de production reviendront au lot 1G.
+urgentes de l'app en service partent du commit `c2b42a2`. Les commandes de
+production reviendront à la bascule.
 
 La version Windows exige Visual Studio avec la charge « Développement Desktop en
 C++ » ; copier tout le dossier `build\windows\x64\runner\Release`.

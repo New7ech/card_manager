@@ -46,8 +46,8 @@ class AppEnvironment {
   static const productionProjectId = 'gestioncarte-8c596';
 
   /// Cette version range les données par organisation ; la base de production
-  /// actuelle n'a pas cette structure. À ouvrir au lot 1G, après la migration
-  /// vers le nouveau projet Firebase.
+  /// actuelle n'a pas cette structure. À ouvrir seulement à la bascule vers le
+  /// nouveau projet Firebase (docs/EXPLOITATION.md).
   static const productionOpen = false;
 
   /// Projet fictif : le préfixe « demo- » interdit aux outils Firebase tout

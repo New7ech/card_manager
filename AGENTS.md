@@ -161,7 +161,7 @@ explicite. Une version Blaze (Cloud Functions + Telegram automatique) existe dan
 
 **Ne pas publier ces règles dans `gestioncarte-8c596`** : ses données sont encore à la racine et
 l'application en service perdrait tout accès. `AppEnvironment.productionOpen` reste `false` tant que
-la migration vers le nouveau projet Firebase (lot 1G) n'est pas faite.
+la migration vers le nouveau projet Firebase n'est pas faite (`docs/EXPLOITATION.md`).
 
 - Structure : `orgs/{orgId}/{members,usernames,invitations,batches,cards,print_events,`
   `duplication_events,export_events,student_images,reports,activity_feed,usage,offer_events}`. `users/{uid}` ne garde que `orgId` et des dates.
@@ -181,11 +181,24 @@ la migration vers le nouveau projet Firebase (lot 1G) n'est pas faite.
 - Limite Firestore (10 accès par opération, 20 par transaction) : `orgs_limits.test.js` garantit une
   marge pour la confirmation de 6 cartes. Le relancer avant d'ajouter un `get`/`exists`.
 
+## 🚚 Migration, sauvegardes et plantages
+
+Mode d'emploi : `docs/EXPLOITATION.md`. Un agent ne lance **jamais** ces outils avec `--reel`.
+
+- `outils/migration/` : `base.mjs` (API REST, garde-fous), `modele.mjs` (correspondance des champs),
+  `operations.mjs` (`migrer`, `verifier`, `retour`), `sauvegarde.mjs`. Simulation par défaut, reprise
+  sans doublon, arrêt avec la liste des anomalies : ne jamais corriger une donnée en silence.
+- `ancien.rules` : règles de l'app en service, copie de `c2b42a2` ; ne pas les faire évoluer.
+- Tout nouveau champ obligatoire d'un document (`batches`, `cards`…) s'ajoute aussi dans `convertir`.
+  `firestore_tests/migration.test.js` rejoue l'aller, le retour et l'aller avec les vraies règles.
+- `CrashReporter` écrit les erreurs imprévues dans `crash_reports` (racine, lu par le super-admin seul) :
+  type et lignes de code, **jamais le message**. `appVersion` doit suivre `pubspec.yaml` (testé).
+
 ## 💳 Offre, quota, suspension et lectures
 
 - L'offre est sur `orgs/{orgId}` (`plan`, `quotaCards`, `quotaMode` `mois`|`total`, `quotaId`,
   `offerEndsAt`, `suspended`), réglée par le super-admin seul, avec sa trace dans `offer_events`
-  (même transaction, `offerEventId`). **Sans offre, aucun nouveau lot** : la migration doit en créer une.
+  (même transaction, `offerEventId`). **Sans offre, aucun nouveau lot** : une organisation migrée reste fermée jusqu'à ce qu'il la règle.
 - `usage/{mois-AAAA-M | quotaId}.exported` compte les cartes **sorties en PDF**, jamais confirmées.
   Il n'avance que dans la transaction de `recordExport`, du nombre exact de clés nouvelles dans
   `exportedKeys` : la même carte réexportée dans le même lot n'est pas recomptée. Mois en UTC.
@@ -424,7 +437,7 @@ node outils/comptes_fictifs.mjs  # comptes fictifs dans l'émulateur
 flutter test
 flutter analyze --no-fatal-infos
 
-# Production fermée jusqu'à la migration (lot 1G) : pas de publication depuis cette version
+# Production fermée jusqu'à la migration (docs/EXPLOITATION.md) : pas de publication depuis cette version
 
 # Règles Firestore sur l'émulateur (Java requis), comptes fictifs
 npm --prefix firestore_tests install

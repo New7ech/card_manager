@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart' as firebase_auth;
 import 'core/services/app_environment.dart';
 import 'core/services/auth_service.dart';
+import 'core/services/crash_reporter.dart';
 import 'core/services/firestore_cache.dart';
 import 'core/services/org_paths.dart';
 import 'core/services/private_pdfs.dart';
@@ -26,6 +27,9 @@ void main() async {
   }
 
   await FirestoreCache.finishPendingClear();
+  CrashReporter.instance.start(
+    firebase_auth.FirebaseAuth.instance.authStateChanges().map((u) => u?.uid),
+  );
   await PrivatePdfs.instance.sweep();
 
   // Le token Telegram ne doit plus jamais résider sur un appareil.

@@ -56,3 +56,7 @@ firestore-debug.log*
 
 # Reintroduirait un projet Firebase fixe sur Android
 /android/app/google-services.json
+
+# Migration et sauvegardes : comptes, correspondances, données de clients
+/outils/migration/prive/
+*.cms

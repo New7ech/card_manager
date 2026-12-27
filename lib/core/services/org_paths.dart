@@ -78,4 +78,7 @@ class RootPaths {
   /// Existe seulement pour un super-admin.
   static JsonDocument platformAdmin(String uid) =>
       _db.collection('platform_admins').doc(uid);
+
+  /// Erreurs imprévues, sans donnée de client (voir CrashReporter).
+  static JsonCollection get crashReports => _db.collection('crash_reports');
 }

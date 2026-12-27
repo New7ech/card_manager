@@ -6,6 +6,7 @@ import '../core/services/auth_service.dart';
 import '../core/services/offer.dart';
 import '../core/services/org_paths.dart';
 import '../core/services/organisation_service.dart';
+import 'crash_reports_screen.dart';
 import 'invitation_dialog.dart';
 import 'offer_dialog.dart';
 
@@ -116,6 +117,15 @@ class _PlatformScreenState extends State<PlatformScreen> {
       appBar: AppBar(
         title: const Text('Organisations'),
         actions: [
+          IconButton(
+            tooltip: 'Plantages',
+            icon: const Icon(Icons.bug_report_outlined),
+            onPressed: () => Navigator.of(context).push(
+              MaterialPageRoute<void>(
+                builder: (_) => const CrashReportsScreen(),
+              ),
+            ),
+          ),
           IconButton(
             tooltip: 'Déconnexion',
             icon: const Icon(Icons.logout),
