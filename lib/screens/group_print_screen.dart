@@ -7,6 +7,7 @@ import 'package:share_plus/share_plus.dart';
 
 import '../core/services/file_service.dart';
 import '../core/services/group_print_order.dart';
+import '../core/services/group_print_receipts.dart';
 import '../core/services/hash_service.dart';
 import '../core/services/payment_gateway.dart';
 import '../core/services/pdf_service.dart';
@@ -16,15 +17,30 @@ import '../core/services/private_pdfs.dart';
 /// rassemble les cartes de ses camarades, paie 125 FCFA par carte, puis
 /// enregistre ou partage la planche PDF pour l'imprimerie.
 ///
-/// Le PDF n'est produit qu'après le paiement ([GroupPrintOrder.canDeliverPdf]).
+/// Le PDF n'est produit qu'après le paiement ([GroupPrintOrder.canDeliverPdf]),
+/// puis gardé sur le téléphone avec son reçu ([GroupPrintReceiptStore]) : le
+/// groupe le retrouve s'il quitte l'écran et revient.
 class GroupPrintScreen extends StatefulWidget {
-  const GroupPrintScreen({super.key, this.gateway, this.pickFiles});
+  const GroupPrintScreen({
+    super.key,
+    this.gateway,
+    this.pickFiles,
+    this.receiptStore,
+    this.buildPdf,
+  });
 
   /// Moyen de paiement ; par défaut le paiement de test (aucun débit).
   final PaymentGateway? gateway;
 
   /// Sélection des fichiers (injectable pour les tests).
   final Future<List<XFile>?> Function()? pickFiles;
+
+  /// Reçus gardés sur le téléphone (injectable pour les tests).
+  final GroupPrintReceiptStore? receiptStore;
+
+  /// Fabrication du PDF (injectable pour les tests).
+  final Future<Uint8List> Function(List<XFile> files, String traceInfo)?
+  buildPdf;
 
   @override
   State<GroupPrintScreen> createState() => _GroupPrintScreenState();
@@ -34,10 +50,34 @@ class _GroupPrintScreenState extends State<GroupPrintScreen> {
   late final PaymentGateway _gateway = widget.gateway ?? TestPaymentGateway();
   late GroupPrintOrder _order = _newOrder();
 
+  late final GroupPrintReceiptStore _store =
+      widget.receiptStore ?? GroupPrintReceiptStore.instance;
+
   bool _busy = false;
   String? _busyLabel;
   Uint8List? _pdfBytes;
   bool _pdfDelivered = false;
+
+  /// Reçu de la commande en cours, une fois gardé sur le téléphone.
+  GroupPrintReceipt? _currentReceipt;
+
+  /// PDF payés lors de visites précédentes, encore sur le téléphone.
+  List<GroupPrintReceipt> _savedReceipts = const [];
+
+  @override
+  void initState() {
+    super.initState();
+    _loadReceipts();
+  }
+
+  Future<void> _loadReceipts() async {
+    try {
+      final receipts = await _store.list();
+      if (mounted) setState(() => _savedReceipts = receipts);
+    } catch (e) {
+      debugPrint('Reçus illisibles : $e');
+    }
+  }
 
   static GroupPrintOrder _newOrder() => GroupPrintOrder(
     reference: GroupPrintOrder.newReference(DateTime.now()),
@@ -109,7 +149,11 @@ class _GroupPrintScreenState extends State<GroupPrintScreen> {
           amountFcfa: _order.totalFcfa,
           testMode: _gateway.isTestMode,
         );
-        _showSnackBar('Paiement reçu. Vous pouvez enregistrer le PDF.');
+        _showSnackBar(
+          await _keepPaidPdf()
+              ? 'Paiement reçu. Le PDF est gardé sur ce téléphone.'
+              : 'Paiement reçu. Enregistrez le PDF avant de quitter cet écran.',
+        );
       } else {
         _order.cancelPayment();
         _showSnackBar(
@@ -151,33 +195,68 @@ class _GroupPrintScreenState extends State<GroupPrintScreen> {
 
   // ── PDF (après paiement seulement) ────────────────────────────────────
 
+  static Future<Uint8List> _defaultBuildPdf(List<XFile> files, String trace) =>
+      PdfService.generateCardGridPdf(files, traceInfo: trace);
+
   Future<Uint8List> _paidPdf() async {
     if (!_order.canDeliverPdf) {
       throw StateError('Le PDF est délivré après le paiement.');
     }
-    return _pdfBytes ??= await PdfService.generateCardGridPdf(
+    final build = widget.buildPdf ?? _defaultBuildPdf;
+    return _pdfBytes ??= await build(
       _order.cards.map((c) => c.file).toList(),
-      traceInfo: _order.traceInfo(),
+      _order.traceInfo(),
     );
+  }
+
+  /// Juste après le paiement : produit le PDF et le garde sur le téléphone
+  /// avec son reçu. `false` si rien n'a pu être gardé (version web, erreur).
+  Future<bool> _keepPaidPdf() async {
+    if (!_store.isAvailable) return false;
+    try {
+      final bytes = await _paidPdf();
+      final receipt = await _store.save(
+        reference: _order.reference,
+        cardCount: _order.cardCount,
+        amountFcfa: _order.paidAmountFcfa!,
+        transactionId: _order.transactionId!,
+        testMode: _order.paidInTestMode,
+        pdfBytes: bytes,
+      );
+      _currentReceipt = receipt;
+      return receipt != null;
+    } catch (e) {
+      debugPrint('PDF payé non gardé : $e');
+      return false;
+    }
   }
 
   Future<void> _savePdf() async {
     if (!_order.canDeliverPdf) return;
+    Uint8List? bytes;
+    await _run('Préparation du PDF...', () async => bytes = await _paidPdf());
+    if (bytes == null) return;
+    if (await _saveBytes(bytes!, _fileName) && mounted) {
+      setState(() => _pdfDelivered = true);
+    }
+  }
+
+  /// Copie le PDF à l'endroit choisi (Téléchargements sur le web).
+  Future<bool> _saveBytes(Uint8List bytes, String fileName) async {
     String? target;
-    await _run('Préparation du PDF...', () async {
-      final bytes = await _paidPdf();
+    await _run('Enregistrement du PDF...', () async {
       if (kIsWeb) {
         await XFile.fromData(
           bytes,
-          name: _fileName,
+          name: fileName,
           mimeType: 'application/pdf',
-        ).saveTo(_fileName);
-        target = 'Téléchargements/$_fileName';
+        ).saveTo(fileName);
+        target = 'Téléchargements/$fileName';
         return;
       }
       target = await FilePicker.platform.saveFile(
         dialogTitle: 'Enregistrer le PDF du groupe',
-        fileName: _fileName,
+        fileName: fileName,
         type: FileType.custom,
         allowedExtensions: ['pdf'],
         bytes: bytes,
@@ -187,10 +266,9 @@ class _GroupPrintScreenState extends State<GroupPrintScreen> {
         await File(target!).writeAsBytes(bytes);
       }
     });
-    if (target != null && mounted) {
-      setState(() => _pdfDelivered = true);
-      _showSnackBar('PDF enregistré : $target');
-    }
+    if (target == null) return false;
+    _showSnackBar('PDF enregistré : $target');
+    return true;
   }
 
   Future<void> _sharePdf() async {
@@ -198,7 +276,10 @@ class _GroupPrintScreenState extends State<GroupPrintScreen> {
     XFile? pdf;
     await _run('Préparation du PDF...', () async {
       final bytes = await _paidPdf();
-      if (kIsWeb) {
+      final kept = _currentReceipt;
+      if (kept != null) {
+        pdf = XFile(kept.pdfPath);
+      } else if (kIsWeb) {
         pdf = XFile.fromData(
           bytes,
           name: _fileName,
@@ -210,22 +291,64 @@ class _GroupPrintScreenState extends State<GroupPrintScreen> {
       }
     });
     if (pdf == null) return;
+    if (await _shareFile(pdf!, _order.reference) && mounted) {
+      setState(() => _pdfDelivered = true);
+    }
+  }
+
+  Future<bool> _shareFile(XFile pdf, String reference) async {
     try {
       final result = await SharePlus.instance.share(
-        ShareParams(
-          files: [pdf!],
-          text: 'Impression groupée ${_order.reference}',
-        ),
+        ShareParams(files: [pdf], text: 'Impression groupée $reference'),
       );
-      if (!mounted) return;
-      if (result.status == ShareResultStatus.success) {
-        setState(() => _pdfDelivered = true);
-      } else if (result.status == ShareResultStatus.unavailable) {
+      if (result.status == ShareResultStatus.unavailable) {
         _showShareUnavailable();
       }
+      return result.status == ShareResultStatus.success;
     } catch (_) {
       _showShareUnavailable();
+      return false;
     }
+  }
+
+  // ── PDF payés lors d'une visite précédente ────────────────────────────
+
+  Future<void> _saveReceipt(GroupPrintReceipt receipt) async {
+    Uint8List? bytes;
+    await _run(
+      'Lecture du PDF...',
+      () async => bytes = Uint8List.fromList(await _store.readPdf(receipt)),
+    );
+    if (bytes != null) await _saveBytes(bytes!, receipt.fileName);
+  }
+
+  Future<void> _shareReceipt(GroupPrintReceipt receipt) =>
+      _shareFile(XFile(receipt.pdfPath), receipt.reference);
+
+  Future<void> _deleteReceipt(GroupPrintReceipt receipt) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Retirer ce PDF du téléphone ?'),
+        content: Text(
+          'Le PDF payé ${receipt.reference} sera effacé de ce téléphone. '
+          "Enregistrez-le d'abord si vous ne l'avez pas encore imprimé.",
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Garder'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Retirer'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    await _run('Suppression...', () => _store.delete(receipt));
+    await _loadReceipts();
   }
 
   void _showShareUnavailable() => _showSnackBar(
@@ -239,7 +362,9 @@ class _GroupPrintScreenState extends State<GroupPrintScreen> {
       _order = _newOrder();
       _pdfBytes = null;
       _pdfDelivered = false;
+      _currentReceipt = null;
     });
+    _loadReceipts();
   }
 
   // ── Outils ────────────────────────────────────────────────────────────
@@ -275,9 +400,11 @@ class _GroupPrintScreenState extends State<GroupPrintScreen> {
       );
   }
 
-  /// Quitter fait perdre la liste, et après paiement le droit au PDF.
+  /// Quitter fait perdre la liste ; après paiement, seulement si le PDF n'a
+  /// pu être ni gardé sur le téléphone ni enregistré.
   bool get _leavingLosesWork =>
-      _order.cardCount > 0 && !(_order.isPaid && _pdfDelivered);
+      _order.cardCount > 0 &&
+      !(_order.isPaid && (_currentReceipt != null || _pdfDelivered));
 
   Future<void> _confirmLeave() async {
     final leave = await showDialog<bool>(
@@ -334,6 +461,7 @@ class _GroupPrintScreenState extends State<GroupPrintScreen> {
               child: ListView(
                 padding: const EdgeInsets.all(16),
                 children: [
+                  ..._receiptSection(),
                   _explanation(),
                   const SizedBox(height: 12),
                   ..._cardTiles(),
@@ -348,6 +476,67 @@ class _GroupPrintScreenState extends State<GroupPrintScreen> {
         ),
       ),
     );
+  }
+
+  /// PDF déjà payés, encore sur le téléphone (hors commande en cours).
+  List<Widget> _receiptSection() {
+    final receipts = _savedReceipts
+        .where((r) => r.reference != _order.reference)
+        .toList();
+    if (receipts.isEmpty) return const [];
+    return [
+      const Text(
+        'PDF déjà payés sur ce téléphone',
+        style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+      ),
+      for (final receipt in receipts)
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  receipt.reference,
+                  style: const TextStyle(fontWeight: FontWeight.bold),
+                ),
+                Text(
+                  '${receipt.cardCount} carte(s) · '
+                  '${GroupPrintPricing.format(receipt.amountFcfa)}'
+                  '${receipt.testMode ? ' · paiement test' : ''} · '
+                  '${_date(receipt.paidAt)}',
+                ),
+                Wrap(
+                  spacing: 4,
+                  children: [
+                    TextButton.icon(
+                      onPressed: _busy ? null : () => _saveReceipt(receipt),
+                      icon: const Icon(Icons.download),
+                      label: const Text('Enregistrer'),
+                    ),
+                    TextButton.icon(
+                      onPressed: _busy ? null : () => _shareReceipt(receipt),
+                      icon: const Icon(Icons.share),
+                      label: const Text('Envoyer'),
+                    ),
+                    TextButton.icon(
+                      onPressed: _busy ? null : () => _deleteReceipt(receipt),
+                      icon: const Icon(Icons.delete_outline),
+                      label: const Text('Retirer'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      const SizedBox(height: 16),
+    ];
+  }
+
+  static String _date(DateTime d) {
+    String two(int v) => v.toString().padLeft(2, '0');
+    return '${two(d.day)}/${two(d.month)}/${d.year} ${two(d.hour)}h${two(d.minute)}';
   }
 
   Widget _explanation() => const Card(
@@ -432,6 +621,11 @@ class _GroupPrintScreenState extends State<GroupPrintScreen> {
                 style: const TextStyle(fontWeight: FontWeight.bold),
               ),
               Text('Reçu : ${_order.transactionId}'),
+              if (_currentReceipt != null)
+                const Text(
+                  'PDF gardé sur ce téléphone : vous le retrouverez ici '
+                  'en revenant.',
+                ),
             ],
           ],
         ),

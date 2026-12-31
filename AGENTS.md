@@ -77,6 +77,7 @@ lib/
 │   ├── firestore_cache.dart     # FirestoreCache — effacement du cache à la déconnexion
 │   ├── hash_service.dart        # Déduplication d'images par hash
 │   ├── group_print_order.dart   # GroupPrintOrder / GroupPrintPricing — impression groupée, péage par carte (Dart pur)
+│   ├── group_print_receipts.dart # GroupPrintReceiptStore — PDF payés et reçus gardés sur l'appareil (30 jours au plus)
 │   ├── payment_gateway.dart     # PaymentGateway / TestPaymentGateway — paiement du péage (mode test seulement)
 │   ├── pdf_service.dart         # Génération des planches PDF (traçabilité du lot dans les propriétés du fichier)
 │   └── file_service.dart
@@ -413,6 +414,13 @@ tout reste sur le téléphone du responsable du groupe (souvent 7 à 10 étudian
    `markPaid()` pour **exactement** le montant dû. L'écran ne génère le PDF
    (`PdfService.generateCardGridPdf`, mention de la commande et du reçu dans les propriétés) qu'à ce
    moment, puis propose « Enregistrer le PDF » ou « Envoyer à l'imprimerie » (partage).
+4. **Reçu gardé** : juste après le paiement, le PDF et son reçu sont écrits par
+   `GroupPrintReceiptStore` dans `impression_groupee/` du dossier privé (hors du dossier `pdf/`
+   nettoyé par `PrivatePdfs.sweep`). En revenant sur l'écran, le groupe retrouve ses PDF payés
+   (« PDF déjà payés sur ce téléphone » : enregistrer, envoyer, retirer). Les PDF contiennent des
+   photos de cartes : effacés quand le groupe les retire, et au plus tard après 30 jours
+   (`GroupPrintReceiptStore.keepFor`). Version web : rien n'est gardé, l'écran demande
+   confirmation avant de quitter tant que le PDF n'est pas enregistré.
 
 **Paiement : mode test uniquement.** `TestPaymentGateway` ne débite rien, n'appelle aucun réseau
 et ne demande aucun compte ; l'écran affiche un bandeau « MODE TEST » et une fenêtre de
@@ -423,8 +431,8 @@ sans décision explicite du propriétaire du projet. Un vrai fournisseur devra :
   l'application seule peut être contourné. Cela suppose un petit serveur ou des Cloud Functions,
   donc la sortie de la formule Spark, à décider avec le propriétaire ;
 - demander le numéro de téléphone du payeur au moment du paiement seulement, sans le garder ;
-- garder le reçu sur le téléphone, pour qu'un groupe qui a payé ne perde pas son PDF en quittant
-  l'écran (aujourd'hui, l'écran demande confirmation avant de quitter).
+- garder le reçu sur le téléphone même si la fabrication du PDF échoue après le paiement
+  (aujourd'hui, un message demande alors d'enregistrer le PDF avant de quitter).
 
 ## 🛠️ Commandes utiles
 
