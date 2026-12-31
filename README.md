@@ -10,7 +10,9 @@ Les fonctionnalités principales sont :
 - duplication d'une carte pour impression ;
 - lecture OCR de PDF de cartes sur Android ;
 - comptes, rôles et statistiques partagées via Firebase ;
-- rapports d'audit partagés manuellement par les administrateurs.
+- rapports d'audit partagés manuellement par les administrateurs ;
+- impression groupée des étudiants, sans compte : 125 FCFA par carte, payés
+  avant d'obtenir le PDF (paiement en **mode test** pour l'instant, aucun débit).
 
 ## Documentation d'exploitation
 

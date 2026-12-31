@@ -117,6 +117,24 @@ class FileService {
     return sel?.files.map((f) => XFile(f.path)).toList();
   }
 
+  /// Impression groupée : sélection multiple de photos ou PDF de cartes,
+  /// sans dossier racine (fichiers reçus des camarades, ex. par WhatsApp).
+  static Future<List<XFile>?> pickCardFiles() async {
+    if (kIsWeb) return _pickFilesWeb();
+    final result = await FilePicker.platform.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: _supportedExtensions
+          .map((e) => e.substring(1))
+          .toList(),
+      allowMultiple: true,
+    );
+    if (result == null) return null; // annulation
+    return [
+      for (final f in result.files)
+        if (f.path != null) XFile(f.path!, name: f.name),
+    ];
+  }
+
   // ── Web ──────────────────────────────────────────────────────────────────
 
   /// Le navigateur ne donne accès ni aux dossiers ni aux chemins : sélection

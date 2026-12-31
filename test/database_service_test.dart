@@ -37,7 +37,11 @@ void main() {
           ],
           'logs': [
             {
-              'timestamp': '2026-09-01T10:00:00.000',
+              // Date relative : le journal ne garde que les 120 derniers
+              // jours, une date fixe finirait par être effacée.
+              'timestamp': DateTime.now()
+                  .subtract(const Duration(days: 10))
+                  .toIso8601String(),
               'username': 'amina_diallo',
               'action': 'Classement',
               'details': 'Ancienne entree',
