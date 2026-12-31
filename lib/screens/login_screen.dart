@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import '../core/services/app_environment.dart';
 import '../core/services/auth_service.dart';
 import '../core/services/last_organisation.dart';
+import 'group_print_screen.dart';
 import 'register_screen.dart';
 
 class LoginScreenNotice {
@@ -354,6 +355,31 @@ class _LoginScreenState extends State<LoginScreen> {
                               ),
                             ),
                             child: const Text("J'ai une invitation"),
+                          ),
+                          const Divider(height: 24),
+                          // Parcours étudiant : sans compte ni invitation.
+                          SizedBox(
+                            width: double.infinity,
+                            child: OutlinedButton.icon(
+                              style: OutlinedButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(
+                                  vertical: 14,
+                                ),
+                                shape: RoundedRectangleBorder(
+                                  borderRadius: BorderRadius.circular(16),
+                                ),
+                              ),
+                              icon: const Icon(Icons.groups_outlined),
+                              label: const Text(
+                                'Étudiant : imprimer les cartes de mon groupe',
+                                textAlign: TextAlign.center,
+                              ),
+                              onPressed: () => Navigator.of(context).push(
+                                MaterialPageRoute(
+                                  builder: (_) => const GroupPrintScreen(),
+                                ),
+                              ),
+                            ),
                           ),
                         ],
                       ),

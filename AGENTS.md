@@ -26,6 +26,9 @@ Outil interne utilisé par des employés pour :
   visite », rôle `imprimerie` ou `admin`), chaque duplication étant tracée dans Firestore.
 - Scanner un PDF multi-pages via OCR natif Android pour en extraire les cartes/noms
   (action **OCR**, « Scanner PDF de cartes », rôles `user` et `admin`).
+- Impression groupée des étudiants, **sans compte** (bouton « Étudiant : imprimer les cartes de
+  mon groupe » de l'écran de connexion) : un groupe rassemble ses cartes, paie 125 FCFA par carte
+  **avant** d'obtenir le PDF, puis l'apporte à l'imprimerie. Voir « Impression groupée ».
 - Informer les administrateurs : rapport d'audit créé automatiquement à chaque impression
   confirmée, rapport final publié par l'opérateur ; lus et partagés depuis l'application.
 
@@ -73,10 +76,13 @@ lib/
 │   ├── private_pdfs.dart        # PrivatePdfs — PDF privés et leur nettoyage
 │   ├── firestore_cache.dart     # FirestoreCache — effacement du cache à la déconnexion
 │   ├── hash_service.dart        # Déduplication d'images par hash
+│   ├── group_print_order.dart   # GroupPrintOrder / GroupPrintPricing — impression groupée, péage par carte (Dart pur)
+│   ├── payment_gateway.dart     # PaymentGateway / TestPaymentGateway — paiement du péage (mode test seulement)
 │   ├── pdf_service.dart         # Génération des planches PDF (traçabilité du lot dans les propriétés du fichier)
 │   └── file_service.dart
 ├── screens/            # Écrans (StatefulWidget), pas de séparation domain/data/presentation :
 │   ├── login_screen.dart / register_screen.dart # connexion / arrivée avec un code d'invitation
+│   ├── group_print_screen.dart  # « Impression groupée » des étudiants, sans compte ni Firebase
 │   ├── session_gate.dart        # SessionGate — users/{uid} → organisation, invitation ou super-admin
 │   ├── my_account_screen.dart   # « Mon compte » : mot de passe, email de récupération
 │   ├── admin_invitations_tab.dart / invitation_dialog.dart # Onglet « Invitations », code à partager
@@ -392,6 +398,33 @@ Onglets (8) : **Tableau de bord** (StreamBuilder Firestore sur `members`, les lo
 compteurs `stats`), **Invitations** (créer, partager, annuler), **Contrôle** (approbation des réimpressions, sorties à vérifier), **Historique** (impressions par matricule ou par opérateur, lues
 sur le serveur ; effacement d'une carte), **Données** (durées de conservation, export), **Rapports** (rapports d'audit et finaux, lecture, partage), **Journal**
 (historique local par appareil, via `DatabaseService.logs`, non synchronisé Firestore).
+
+## 🎓 Impression groupée (étudiants, sans compte)
+
+`GroupPrintScreen`, ouvert depuis l'écran de connexion, ne touche ni Firebase Auth ni Firestore :
+tout reste sur le téléphone du responsable du groupe (souvent 7 à 10 étudiants).
+
+1. **Collecte** : le responsable ajoute les photos ou PDF reçus de ses camarades
+   (`FileService.pickCardFiles`). Les doublons (même empreinte SHA-256) sont écartés.
+2. **Péage** : `GroupPrintPricing.pricePerCardFcfa` = **125 FCFA par carte** (7 cartes = 875 FCFA).
+   `startPayment()` fige la liste et le montant ; un refus ou une annulation (`cancelPayment()`)
+   rend la liste modifiable.
+3. **PDF** : `GroupPrintOrder.canDeliverPdf` n'est vrai qu'à l'état `payee`, atteint par
+   `markPaid()` pour **exactement** le montant dû. L'écran ne génère le PDF
+   (`PdfService.generateCardGridPdf`, mention de la commande et du reçu dans les propriétés) qu'à ce
+   moment, puis propose « Enregistrer le PDF » ou « Envoyer à l'imprimerie » (partage).
+
+**Paiement : mode test uniquement.** `TestPaymentGateway` ne débite rien, n'appelle aucun réseau
+et ne demande aucun compte ; l'écran affiche un bandeau « MODE TEST » et une fenêtre de
+simulation (réussi / refus). Ne pas brancher de vrai fournisseur (Orange Money, Moov Money…)
+sans décision explicite du propriétaire du projet. Un vrai fournisseur devra :
+
+- confirmer le paiement **côté serveur** (webhook) avant de libérer le PDF : un contrôle dans
+  l'application seule peut être contourné. Cela suppose un petit serveur ou des Cloud Functions,
+  donc la sortie de la formule Spark, à décider avec le propriétaire ;
+- demander le numéro de téléphone du payeur au moment du paiement seulement, sans le garder ;
+- garder le reçu sur le téléphone, pour qu'un groupe qui a payé ne perde pas son PDF en quittant
+  l'écran (aujourd'hui, l'écran demande confirmation avant de quitter).
 
 ## 🛠️ Commandes utiles
 
