@@ -14,7 +14,9 @@ List<XFile> _files(int count, {String prefix = 'carte'}) => [
 ];
 
 Future<void> _pump(WidgetTester tester, List<List<XFile>> picks) async {
+  // Grand écran logique : toute la liste (cartes, total, boutons) est bâtie.
   tester.view.physicalSize = const Size(1200, 3000);
+  tester.view.devicePixelRatio = 1.0;
   addTearDown(tester.view.reset);
   final queue = [...picks];
   await tester.pumpWidget(
